@@ -2485,6 +2485,21 @@ function initReview() {
     etfHistDays = Number(btn.dataset.days);
     loadEtfFlowHistory();
   }));
+  const etfWrap = $("#rv-etf"), etfToggle = $("#rv-etf-toggle");
+  if (etfWrap && etfToggle) {
+    const applyEtfCollapsed = collapsed => {
+      etfWrap.classList.toggle("is-collapsed", collapsed);
+      etfToggle.setAttribute("aria-expanded", String(!collapsed));
+    };
+    let collapsed = false;
+    try { collapsed = localStorage.getItem("rvEtfCollapsed") === "1"; } catch (_) { /* 隐私模式忽略 */ }
+    applyEtfCollapsed(collapsed);
+    etfToggle.addEventListener("click", () => {
+      collapsed = !etfWrap.classList.contains("is-collapsed");
+      applyEtfCollapsed(collapsed);
+      try { localStorage.setItem("rvEtfCollapsed", collapsed ? "1" : "0"); } catch (_) { /* ignore */ }
+    });
+  }
   $("#rv-hold-form").addEventListener("submit", async e => {
     e.preventDefault();
     const msg = $("#rv-hold-msg");

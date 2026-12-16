@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0a0a0c">
 <title>STOCKMON — 年线破位监控</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ff5449' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 9L9 3l-3 9H2'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=6">
+<link rel="stylesheet" href="/static/style.css?v=7">
 </head>
 <body>
 
@@ -201,36 +201,41 @@
         <div id="rv-us" class="rv-us-row"></div>
         <div id="rv-breadth" class="rv-breadth"></div>
         <div id="rv-step1-reasons" class="rv-reasons"></div>
-        <div class="rv-etf">
+        <div class="rv-etf" id="rv-etf">
           <div class="rv-etf-head">
-            <div class="rv-sub-head">宽基 ETF 资金动向 · 疑似国家队</div>
+            <button type="button" class="rv-etf-toggle" id="rv-etf-toggle" aria-expanded="true" aria-controls="rv-etf-body" title="展开 / 收起明细">
+              <span class="ic" data-icon="chevron-down"></span>
+              <span class="rv-sub-head">宽基 ETF 资金动向 · 疑似国家队</span>
+            </button>
             <div id="rv-etf-meta" class="rv-sub-note"></div>
           </div>
-          <div id="rv-etf-notes" class="rv-notes" hidden></div>
           <div id="rv-etf-summary" class="rv-etf-summary"></div>
-          <div class="rv-etf-block">
-            <div class="rv-sub-head">当日放量脉冲时间线（5 分钟聚合）</div>
-            <div id="rv-etf-timeline" class="rv-etf-timeline"></div>
-          </div>
-          <div class="rv-etf-block">
-            <div class="rv-sub-head">ETF 明细（份额变化 / 成交额 / 放量脉冲时点）</div>
-            <div id="rv-etf-table"></div>
-          </div>
-          <div class="rv-etf-block">
-            <div class="rv-etf-hist-head">
-              <div class="rv-sub-head">历史资金力度（按日）</div>
-              <div class="rv-range" id="rv-etf-range" role="group" aria-label="统计区间">
-                <button type="button" class="rv-range-btn" data-days="7">近 7 天</button>
-                <button type="button" class="rv-range-btn" data-days="14">近 14 天</button>
-                <button type="button" class="rv-range-btn is-active" data-days="30">近 30 天</button>
-                <button type="button" class="rv-range-btn" data-days="60">近 60 天</button>
-              </div>
+          <div id="rv-etf-body" class="rv-etf-body">
+            <div id="rv-etf-notes" class="rv-notes" hidden></div>
+            <div class="rv-etf-block">
+              <div class="rv-sub-head">当日放量脉冲时间线（5 分钟聚合）</div>
+              <div id="rv-etf-timeline" class="rv-etf-timeline"></div>
             </div>
-            <div id="rv-etf-hist-meta" class="rv-sub-note"></div>
-            <div id="rv-etf-hist" class="rv-etf-hist"></div>
-            <div id="rv-etf-bycode"></div>
+            <div class="rv-etf-block">
+              <div class="rv-sub-head">ETF 明细（份额变化 / 成交额 / 放量脉冲时点）</div>
+              <div id="rv-etf-table"></div>
+            </div>
+            <div class="rv-etf-block">
+              <div class="rv-etf-hist-head">
+                <div class="rv-sub-head">历史资金力度（按日）</div>
+                <div class="rv-range" id="rv-etf-range" role="group" aria-label="统计区间">
+                  <button type="button" class="rv-range-btn" data-days="7">近 7 天</button>
+                  <button type="button" class="rv-range-btn" data-days="14">近 14 天</button>
+                  <button type="button" class="rv-range-btn is-active" data-days="30">近 30 天</button>
+                  <button type="button" class="rv-range-btn" data-days="60">近 60 天</button>
+                </div>
+              </div>
+              <div id="rv-etf-hist-meta" class="rv-sub-note"></div>
+              <div id="rv-etf-hist" class="rv-etf-hist"></div>
+              <div id="rv-etf-bycode"></div>
+            </div>
+            <div class="rv-sub-note rv-etf-tip">口径：份额变化 = 一级市场净申赎（T+1 披露口径，对比上一有份额记录的交易日）；放量脉冲 = 单位时间成交额 ≥ 近 20 日日均单位时间成交额 × 4（相邻放量合并成段；拉升/托底记疑似买入，下砸记疑似卖出）；公开行情无法确认买方身份，结论均为「疑似」，不构成投资建议。</div>
           </div>
-          <div class="rv-sub-note rv-etf-tip">口径：份额变化 = 一级市场净申赎（T+1 披露口径，对比上一有份额记录的交易日）；放量脉冲 = 单位时间成交额 ≥ 近 20 日日均单位时间成交额 × 4（相邻放量合并成段；拉升/托底记疑似买入，下砸记疑似卖出）；公开行情无法确认买方身份，结论均为「疑似」，不构成投资建议。</div>
         </div>
         <textarea id="rv-note-market" class="rv-note" data-note="market" rows="2"
           placeholder="本步备注（可选）：量能变化、领涨/领跌方向、指数与情绪的背离……"></textarea>
@@ -640,6 +645,6 @@
 </div>
 
 <script src="/static/icons.js?v=4"></script>
-<script src="/static/app.js?v=6"></script>
+<script src="/static/app.js?v=7"></script>
 </body>
 </html>
