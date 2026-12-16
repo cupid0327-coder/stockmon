@@ -88,6 +88,39 @@ CREATE TABLE IF NOT EXISTS instrument_status (
     st_note        TEXT,
     updated_at     TEXT
 );
+CREATE TABLE IF NOT EXISTS review_holdings (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    market      TEXT NOT NULL DEFAULT 'cn_stock',
+    code        TEXT NOT NULL,
+    name        TEXT NOT NULL DEFAULT '',
+    sina_code   TEXT,
+    secid       TEXT,
+    cost        REAL,
+    shares      REAL,
+    stop_loss   REAL,
+    take_profit REAL,
+    thesis      TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT,
+    UNIQUE (user_id, market, code)
+);
+CREATE TABLE IF NOT EXISTS review_plans (
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    date        TEXT NOT NULL,
+    summary     TEXT NOT NULL DEFAULT '',
+    watch_items TEXT NOT NULL DEFAULT '',
+    if_then     TEXT NOT NULL DEFAULT '',
+    notes_json  TEXT NOT NULL DEFAULT '{}',
+    updated_at  TEXT,
+    PRIMARY KEY (user_id, date)
+);
+CREATE TABLE IF NOT EXISTS review_snapshots (
+    date         TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
 """
 
 

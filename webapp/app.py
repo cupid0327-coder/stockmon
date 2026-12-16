@@ -18,6 +18,7 @@ from pydantic import BaseModel
 import re
 
 from . import auth, baseline_gen, config, db, mailer, quotes as quotes_mod
+from . import review as review_mod
 from .scheduler import get_scheduler, detector_module
 
 logging.basicConfig(level=logging.INFO,
@@ -777,6 +778,163 @@ def instrument_kline(instrument_id: int, user=Depends(current_user),
     }
     return {"bars": data["bars"], "source": data["source"],
             "ma250": row["ma250"], "st": st}
+
+
+# ---------- daily review（每日复盘五步法）----------
+
+class ReviewHoldingBody(BaseModel):
+    market: str = "cn_stock"
+    code: str
+    cost: float | None = None
+    shares: float | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    thesis: str = ""
+    note: str = ""
+
+
+class ReviewHoldingPatch(BaseModel):
+    cost: float | None = None
+    shares: float | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    thesis: str | None = None
+    note: str | None = None
+
+
+class ReviewPlanBody(BaseModel):
+    date: str | None = None
+    summary: str | None = None
+    watch_items: str | None = None
+    if_then: str | None = None
+    notes: dict | None = None
+
+
+def _parse_review_date(date_str):
+    if not date_str:
+        return None
+    try:
+        return datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
+
+
+def _opt_positive(v, label):
+    if v is None:
+        return None
+    if v <= 0:
+        raise HTTPException(400, f"{label}必须大于 0")
+    return float(v)
+
+
+@app.get("/api/review")
+def review_get(date: str = "", refresh: int = 0,
+               user=Depends(current_user), conn=Depends(get_conn)):
+    d = _parse_review_date(date)
+    try:
+        return review_mod.build_review(conn, user["id"], d, force=bool(refresh))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/review/history")
+def review_history(limit: int = 30, user=Depends(current_user),
+                   conn=Depends(get_conn)):
+    limit = max(1, min(120, limit))
+    return {"items": review_mod.list_history(conn, user["id"], limit)}
+
+
+@app.post("/api/review/holdings")
+def review_holding_add(body: ReviewHoldingBody, user=Depends(current_user),
+                       conn=Depends(get_conn)):
+    market = (body.market or "cn_stock").strip()
+    if market not in ("cn_stock", "cn_index", "us_stock", "us_index"):
+        raise HTTPException(400, "market 取值无效")
+    code = (body.code or "").strip()
+    if market.startswith("us_"):
+        code = code.upper()
+    if not code:
+        raise HTTPException(400, "请填写代码")
+    cost = _opt_positive(body.cost, "成本价")
+    shares = _opt_positive(body.shares, "持仓数量")
+    stop = _opt_positive(body.stop_loss, "止损价")
+    target = _opt_positive(body.take_profit, "止盈价")
+    try:
+        ident = baseline_gen.resolve(market, code)
+    except baseline_gen.BaselineError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"行情数据源请求失败：{e}")
+    try:
+        cur = conn.execute(
+            "INSERT INTO review_holdings (user_id, market, code, name, sina_code, "
+            "secid, cost, shares, stop_loss, take_profit, thesis, note, "
+            "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+            (user["id"], market, ident["code"], ident["name"],
+             ident["sina_code"], ident["secid"], cost, shares, stop, target,
+             (body.thesis or "").strip()[:2000], (body.note or "").strip()[:2000]))
+        conn.commit()
+    except Exception:
+        raise HTTPException(409, "该持仓已在列表中，可直接修改")
+    row = conn.execute("SELECT * FROM review_holdings WHERE id = ?",
+                       (cur.lastrowid,)).fetchone()
+    return {"ok": True, "holding": dict(row)}
+
+
+@app.patch("/api/review/holdings/{holding_id}")
+def review_holding_update(holding_id: int, body: ReviewHoldingPatch,
+                          user=Depends(current_user), conn=Depends(get_conn)):
+    row = conn.execute(
+        "SELECT * FROM review_holdings WHERE id = ? AND user_id = ?",
+        (holding_id, user["id"])).fetchone()
+    if not row:
+        raise HTTPException(404, "持仓不存在")
+    data = body.model_dump(exclude_unset=True)
+    sets, vals = [], []
+    for k, label in (("cost", "成本价"), ("shares", "持仓数量"),
+                     ("stop_loss", "止损价"), ("take_profit", "止盈价")):
+        if k in data:
+            sets.append(f"{k} = ?")
+            vals.append(_opt_positive(data[k], label))
+    for k in ("thesis", "note"):
+        if k in data:
+            sets.append(f"{k} = ?")
+            vals.append((data[k] or "").strip()[:2000])
+    if not sets:
+        return {"ok": True, "holding": dict(row)}
+    sets.append("updated_at = datetime('now')")
+    vals.append(holding_id)
+    conn.execute(f"UPDATE review_holdings SET {', '.join(sets)} "
+                 f"WHERE id = ? AND user_id = ?", vals + [user["id"]])
+    conn.commit()
+    row = conn.execute("SELECT * FROM review_holdings WHERE id = ?",
+                       (holding_id,)).fetchone()
+    return {"ok": True, "holding": dict(row)}
+
+
+@app.delete("/api/review/holdings/{holding_id}")
+def review_holding_delete(holding_id: int, user=Depends(current_user),
+                          conn=Depends(get_conn)):
+    cur = conn.execute(
+        "DELETE FROM review_holdings WHERE id = ? AND user_id = ?",
+        (holding_id, user["id"]))
+    conn.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(404, "持仓不存在")
+    return {"ok": True}
+
+
+@app.put("/api/review/plan")
+def review_plan_save(body: ReviewPlanBody, user=Depends(current_user),
+                     conn=Depends(get_conn)):
+    d = _parse_review_date(body.date) or review_mod.review_date()
+    if d > review_mod.review_date():
+        raise HTTPException(400, "不能给未来日期写复盘计划")
+    plan = review_mod.save_plan(conn, user["id"], d,
+                                body.model_dump(exclude_unset=True))
+    return {"ok": True, "date": d.isoformat(), "plan": plan}
 
 
 # ---------- static SPA ----------

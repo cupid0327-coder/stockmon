@@ -1,0 +1,425 @@
+"""每日复盘五步法：规则引擎、快照缓存、持仓/计划接口契约。"""
+from datetime import date, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from webapp import auth, baseline_gen, db, quotes as quotes_mod, review
+
+CN = review.CN_TZ
+
+
+# ---------------------------------------------------------------- rules
+
+def test_review_date_rolls_back_before_close_and_on_weekend():
+    # 交易日 15:05 前 → 上一交易日
+    assert review.review_date(datetime(2026, 12, 16, 10, 0, tzinfo=CN)) == date(2026, 12, 15)
+    # 收盘后 → 当日
+    assert review.review_date(datetime(2026, 12, 16, 16, 0, tzinfo=CN)) == date(2026, 12, 16)
+    # 周六 → 周五
+    assert review.review_date(datetime(2026, 12, 19, 12, 0, tzinfo=CN)) == date(2026, 12, 18)
+    # 周一开盘前 → 上周五
+    assert review.review_date(datetime(2026, 12, 21, 9, 0, tzinfo=CN)) == date(2026, 12, 18)
+
+
+def test_prev_trading_day_skips_weekend():
+    assert review.prev_trading_day(date(2026, 12, 21)) == date(2026, 12, 18)
+    assert review.prev_trading_day(date(2026, 12, 16)) == date(2026, 12, 15)
+
+
+def test_parse_sina_index_fields_and_pct():
+    raw = ('var hq_str_sh000001="上证指数,3608.43,3627.56,3622.14,3638.81,'
+           '3606.47,0,0,413067795,662028251960,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,'
+           '0,0,0,0,0,2026-12-16,15:35:57,00";')
+    out = review._parse_sina_index(raw.encode("gbk"))
+    q = out["sh000001"]
+    assert q["price"] == 3622.14
+    assert q["change_pct"] == -0.15
+    assert q["amount"] == 662028251960.0
+    assert q["date"] == "2026-12-16"
+
+
+def test_parse_tencent_index_fallback_amount_unit():
+    raw = ('v_sh000001="1~上证指数~000001~3622.14~3627.56~3608.43~413067795~0~0~0.00~'
+           '0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~'
+           '0~~20261216161427~-5.42~-0.15~3638.81~3606.47~3622.14/413067795/662028251960~'
+           '413067795~66202825~0.85";')
+    q = review._parse_tencent_index(raw)["sh000001"]
+    assert q["price"] == 3622.14
+    assert q["change_pct"] == -0.15
+    assert q["amount"] == 662028251960.0
+    # 复合字段缺失时不报错，成交额退化为 0
+    raw2 = raw.replace("3622.14/413067795/662028251960", "x")
+    assert review._parse_tencent_index(raw2)["sh000001"]["amount"] == 0.0
+
+
+def test_summarize_pools_ladder_height_and_zb_rate():
+    raw = {
+        "zt": {"tc": 3, "pool": [
+            {"c": "600001", "n": "甲", "p": 11000, "zdp": 10.0, "lbc": 3,
+             "fbt": 92501, "fund": 1e8, "hybk": "半导体"},
+            {"c": "600002", "n": "乙", "p": 5500, "zdp": 9.99, "lbc": 2,
+             "fbt": 93500, "fund": 5e7, "hybk": "算力"},
+            {"c": "000003", "n": "丙", "p": 3300, "zdp": 10.0, "lbc": 1,
+             "fbt": 100000, "fund": 1e7, "hybk": "算力"},
+        ]},
+        "dt": {"tc": 1, "pool": [
+            {"c": "600009", "n": "丁", "p": 48500, "zdp": -10.0, "days": 2,
+             "hybk": "汽车"},
+        ]},
+        "zb": {"tc": 2, "pool": [
+            {"c": "600008", "n": "戊", "p": 1000, "zdp": 5.0, "zbc": 1},
+        ]},
+    }
+    s = review.summarize_pools(raw)
+    assert s["zt"] == 3 and s["dt"] == 1 and s["zb"] == 2
+    assert s["height"] == 3
+    assert s["ladder"] == [{"lbc": 3, "count": 1}, {"lbc": 2, "count": 1},
+                           {"lbc": 1, "count": 1}]
+    assert s["zb_rate"] == 40.0            # 2 / (3 + 2)
+    assert s["high"][0]["name"] == "甲"
+    assert s["zt_codes"] == ["600001", "600002", "000003"]
+    assert review.summarize_pools({"zt": None, "dt": None, "zb": None}) is None
+
+
+def test_grade_market_levels():
+    idx = [
+        {"code": "000001", "change_pct": 1.8},
+        {"code": "399001", "change_pct": 2.0},
+        {"code": "399006", "change_pct": 2.2},
+        {"code": "000300", "change_pct": 1.6},
+    ]
+    breadth = {"up_ratio": 0.78}
+    pools = {"zt": 90, "dt": 2}
+    g = review.grade_market(idx, breadth, pools)
+    assert g["label"] == "强势" and g["cls"] == "up" and g["score"] >= 4
+
+    idx_down = [{"code": c, "change_pct": -2.0} for c in
+                ("000001", "399001", "399006", "000300")]
+    g2 = review.grade_market(idx_down, {"up_ratio": 0.2}, {"zt": 8, "dt": 30})
+    assert g2["label"] == "弱势" and g2["cls"] == "down"
+
+    # 广度缺失时仍可只用指数判定，并在理由里注明
+    g3 = review.grade_market([{"code": "000001", "change_pct": 0.1}], None, None)
+    assert g3["label"] == "震荡"
+    assert any("涨跌家数不可用" in r for r in g3["reasons"])
+
+
+def test_grade_sentiment_extremes_and_missing():
+    hot_pools = {"zt": 90, "dt": 0, "zb_rate": 10.0, "height": 7}
+    hot = review.grade_sentiment(hot_pools, {"avg_chg": 5.0, "promote_rate": 40.0,
+                                             "promote": 10, "count": 25}, {"up_ratio": 0.8})
+    assert hot["label"] == "亢奋" and hot["score"] >= 80
+    cold_pools = {"zt": 10, "dt": 25, "zb_rate": 50.0, "height": 2}
+    cold = review.grade_sentiment(cold_pools, {"avg_chg": -3.0, "promote_rate": 5.0,
+                                               "promote": 1, "count": 20}, {"up_ratio": 0.2})
+    assert cold["label"] == "冰点" and cold["score"] <= 30
+    missing = review.grade_sentiment(None, None, None)
+    assert missing["score"] is None and missing["label"] == "数据不足"
+
+
+def _board(code, name, chg, fund, up, down):
+    return {"code": code, "name": name, "chg": chg, "fund": fund,
+            "up": up, "down": down, "up_ratio": round(up / (up + down), 4) if up + down else None,
+            "leader": "领涨股", "leader_chg": 10.0, "leader_code": "600000"}
+
+
+def test_pick_mainlines_requires_all_three_conditions():
+    sectors = {
+        "industries": [
+            _board("BK1", "半导体", 3.2, 6e8, 40, 5),     # 全满足
+            _board("BK2", "煤炭", 2.5, -2e8, 20, 5),      # 资金净流出 → 淘汰
+            _board("BK3", "银行", 0.8, 3e8, 30, 2),       # 涨幅不足 → 淘汰
+            _board("BK4", "地产", 2.2, 1e8, 8, 12),       # 上涨占比 <60% → 淘汰
+        ],
+        "concepts": [
+            _board("BK5", "机器人", 4.1, 1.2e9, 45, 3),
+        ],
+    }
+    cands = review.pick_mainlines(sectors)
+    assert [c["name"] for c in cands] == ["机器人", "半导体"]
+    assert "主力大幅净流入" in cands[0]["tags"]
+    assert cands[0]["streak"] == 1
+    # 连续两日上榜 → streak=2 且带「连续2日」标签
+    cands2 = review.pick_mainlines(sectors, [{"BK5"}])
+    assert cands2[0]["streak"] == 2
+    assert "连续2日" in cands2[0]["tags"]
+    assert cands2[1]["streak"] == 1
+
+
+# ---------------------------------------------------------------- snapshot cache
+
+def _auto_fixture(indices=True):
+    return {
+        "date": "2026-12-16", "asof": "2026-12-16 16:00", "notes": [],
+        "step1": {"title": "看大盘", "indices": [{"code": "000001", "name": "上证指数",
+                                                  "price": 3600.0, "change_pct": 1.0,
+                                                  "amount": 1e12}] if indices else [],
+                  "us_indices": [], "turnover": None, "breadth": None,
+                  "pools": None,
+                  "grade": {"label": "偏强", "cls": "up", "score": 2,
+                            "avg_chg": 1.0, "reasons": []}},
+        "step2": {"title": "找主线", "industries": [], "concepts": [],
+                  "losers": [], "candidates": [], "conclusion": ""},
+        "step3": {"title": "辨情绪", "temperature": {"score": 55, "label": "中性",
+                                                     "cls": "flat", "reasons": []},
+                  "zt": None, "dt": None, "zb": None, "zb_rate": None,
+                  "height": None, "ladder": [], "high": [], "zt_top": [],
+                  "dt_top": [], "prev_zt": None},
+    }
+
+
+def test_get_auto_caches_snapshot_and_serves_past_dates(conn, monkeypatch):
+    calls = []
+
+    def fake_collect(c, d):
+        calls.append(d)
+        return _auto_fixture()
+
+    monkeypatch.setattr(review, "collect_auto", fake_collect)
+    today = review.review_date()
+    a1, cached1 = review.get_auto(conn, today)
+    assert cached1 is False and len(calls) == 1
+    a2, cached2 = review.get_auto(conn, today)
+    assert cached2 is True and len(calls) == 1      # 10 分钟内不重复拉取
+    # 历史日期：有快照直接回放，不再取数
+    past = date(2026, 1, 5)
+    conn.execute("INSERT INTO review_snapshots (date, payload_json, created_at) "
+                 "VALUES (?,?,?)", ("2026-01-05", __import__("json").dumps(_auto_fixture()),
+                                    "2026-01-05T16:00:00"))
+    conn.commit()
+    a3, cached3 = review.get_auto(conn, past)
+    assert cached3 is True and a3["step1"]["grade"]["label"] == "偏强"
+    assert len(calls) == 1
+    # 历史日期无快照 → LookupError
+    with pytest.raises(LookupError):
+        review.get_auto(conn, date(2026, 1, 6))
+    # 未来日期 → ValueError
+    with pytest.raises(ValueError):
+        review.get_auto(conn, date(2099, 1, 1))
+
+
+def test_get_auto_degraded_snapshot_retries_quickly(conn, monkeypatch):
+    calls = []
+
+    def fake_collect(c, d):
+        calls.append(d)
+        out = _auto_fixture()
+        out["notes"] = ["涨跌家数暂不可用"]
+        return out
+
+    monkeypatch.setattr(review, "collect_auto", fake_collect)
+    today = review.review_date()
+    review.get_auto(conn, today)
+    # 把快照时间改到 2 分钟前：正常快照仍有效，降级快照（有 notes）应重试
+    conn.execute("UPDATE review_snapshots SET created_at = datetime('now', '-2 minutes')")
+    conn.commit()
+    _, cached = review.get_auto(conn, today)
+    assert cached is False and len(calls) == 2
+
+
+# ---------------------------------------------------------------- API contract
+
+@pytest.fixture
+def client():
+    from webapp.app import app
+    return TestClient(app)
+
+
+def _make_user(username="admin01", password="supersecret", role="admin", approved=1):
+    conn = db.connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO users (username, password_hash, role, approved, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (username, auth.hash_password(password), role, approved,
+             auth._now().isoformat()))
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def _login(client, username="admin01", password="supersecret"):
+    auth._login_hits.clear()      # 不受其它用例的登录限流计数影响
+    r = client.post("/api/login", json={"username": username, "password": password})
+    assert r.status_code == 200, r.text
+    return client
+
+
+def test_review_requires_login(client):
+    assert client.get("/api/review").status_code == 401
+    assert client.get("/api/review/holdings").status_code in (401, 405)
+    assert client.post("/api/review/holdings", json={"code": "600519"}).status_code == 401
+
+
+def test_review_get_shape_and_plan_roundtrip(client, monkeypatch):
+    _make_user()
+    _login(client)
+    monkeypatch.setattr(review, "collect_auto", lambda c, d: _auto_fixture())
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes",
+                        lambda rows: ({}, False))
+    r = client.get("/api/review")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    for k in ("date", "step1", "step2", "step3", "step4", "step5"):
+        assert k in body
+    assert body["step1"]["grade"]["label"] == "偏强"
+    assert body["step4"]["holdings"] == []
+    assert body["step5"]["plan"]["summary"] == ""
+
+    # 保存计划与各步备注
+    r = client.put("/api/review/plan", json={
+        "date": body["date"], "summary": "指数强、情绪中性",
+        "watch_items": "上证 3600\n半导体持续性",
+        "if_then": "如果高开缩量，不追",
+        "notes": {"market": "量能一般", "holding": "无持仓"}})
+    assert r.status_code == 200, r.text
+    r2 = client.get("/api/review")
+    plan = r2.json()["step5"]["plan"]
+    assert plan["summary"] == "指数强、情绪中性"
+    assert plan["watch_items"].startswith("上证 3600")
+    assert plan["if_then"] == "如果高开缩量，不追"
+    assert plan["notes"]["market"] == "量能一般"
+    # 历史列表包含当日且标记已写计划
+    hist = client.get("/api/review/history").json()["items"]
+    assert hist and hist[0]["date"] == body["date"] and hist[0]["has_plan"] is True
+    assert hist[0]["market_grade"] == "偏强"
+
+
+def test_review_holdings_crud_and_evaluation(client, monkeypatch):
+    _make_user()
+    _login(client)
+    monkeypatch.setattr(review, "collect_auto", lambda c, d: _auto_fixture())
+
+    def fake_resolve(market, code):
+        if market == "cn_stock" and code == "600519":
+            return {"code": "600519", "name": "贵州茅台", "sina_code": "sh600519",
+                    "secid": "1.600519", "volume_waived": 0}
+        raise baseline_gen.BaselineError("未找到该代码")
+
+    monkeypatch.setattr(baseline_gen, "resolve", fake_resolve)
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes", lambda rows: ({
+        "sh600519": {"price": 1200.0, "day_change_pct": -2.5, "volume_ratio": 1.8},
+    }, False))
+
+    # 非法参数
+    assert client.post("/api/review/holdings", json={"code": "600519", "cost": -1}).status_code == 400
+    assert client.post("/api/review/holdings", json={"code": "999999"}).status_code == 400
+
+    r = client.post("/api/review/holdings", json={
+        "market": "cn_stock", "code": "600519", "cost": 1300,
+        "stop_loss": 1250, "take_profit": 1800, "thesis": "跌破年线止损"})
+    assert r.status_code == 200, r.text
+    hid = r.json()["holding"]["id"]
+    assert r.json()["holding"]["name"] == "贵州茅台"
+    # 重复添加 → 409
+    assert client.post("/api/review/holdings", json={"code": "600519"}).status_code == 409
+
+    # 复盘里能看到持仓评估：现价 1200 ≤ 止损 1250 → 触发止损
+    body = client.get("/api/review").json()
+    h = body["step4"]["holdings"][0]
+    assert h["price"] == 1200.0 and h["pnl_pct"] == pytest.approx(-7.69, abs=0.01)
+    assert h["stop_hit"] is True and h["state"] == "触发止损"
+    assert h["stop_dist_pct"] == pytest.approx(-4.0, abs=0.01)
+    assert body["step4"]["summary"]["stopped"] == 1
+    assert any("已触发止损" in s for s in body["step5"]["suggestions"])
+
+    # 修改止损价到 1100 → 不再触发
+    r = client.patch(f"/api/review/holdings/{hid}", json={"stop_loss": 1100})
+    assert r.status_code == 200 and r.json()["holding"]["stop_loss"] == 1100
+    body = client.get("/api/review").json()
+    assert body["step4"]["holdings"][0]["stop_hit"] is False
+
+    # 删除
+    assert client.delete(f"/api/review/holdings/{hid}").status_code == 200
+    assert client.delete(f"/api/review/holdings/{hid}").status_code == 404
+    assert client.get("/api/review").json()["step4"]["holdings"] == []
+
+
+def test_review_holdings_are_per_user(client, monkeypatch):
+    _make_user("admin01")
+    _make_user("user02", role="user")
+    monkeypatch.setattr(review, "collect_auto", lambda c, d: _auto_fixture())
+    monkeypatch.setattr(baseline_gen, "resolve", lambda m, c: {
+        "code": c, "name": "测试股", "sina_code": "sh" + c,
+        "secid": "1." + c, "volume_waived": 0})
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes",
+                        lambda rows: ({}, False))
+    _login(client, "admin01")
+    r = client.post("/api/review/holdings", json={"code": "600000"})
+    assert r.status_code == 200
+    hid = r.json()["holding"]["id"]
+    client.post("/api/logout")
+    _login(client, "user02", "supersecret")
+    assert client.get("/api/review").json()["step4"]["holdings"] == []
+    assert client.patch(f"/api/review/holdings/{hid}", json={"cost": 1}).status_code == 404
+    assert client.delete(f"/api/review/holdings/{hid}").status_code == 404
+
+
+def test_review_rejects_future_plan_date(client):
+    _make_user()
+    _login(client)
+    r = client.put("/api/review/plan", json={"date": "2099-01-01", "summary": "x"})
+    assert r.status_code == 400
+
+
+# ---------------------------------------------------------------- sina fallbacks
+
+def test_limit_cap_by_board_and_st():
+    assert review._limit_cap("600000", "浦发银行") == 10.0
+    assert review._limit_cap("300750", "宁德时代") == 20.0
+    assert review._limit_cap("688981", "中芯国际") == 20.0
+    assert review._limit_cap("920023", "*ST田野") == 30.0
+    assert review._limit_cap("000001", "ST某股") == 5.0
+
+
+def test_parse_sina_boards_fields():
+    raw = ('var S_Finance_bankuai_sinaindustry = {"new_blhy":"new_blhy,玻璃行业,'
+           '19,12.84,0.0094,0.0738,265146222,4120454982,sz300395,1.832,65.600,'
+           '1.180,菲利华"};')
+    out = review._parse_sina_boards(raw)
+    assert len(out) == 1
+    b = out[0]
+    assert b["name"] == "玻璃行业" and b["chg"] == 0.07
+    assert b["count"] == 19 and b["leader"] == "菲利华"
+    assert b["leader_chg"] == 1.832 and b["fund"] is None
+
+
+def test_pick_mainlines_sina_fallback_uses_strength_only():
+    sectors = {"source": "sina", "industries": [
+        {"code": "hy1", "name": "摩托车", "chg": 3.1, "fund": None, "up": None,
+         "down": None, "up_ratio": None, "count": 6, "leader": "甲", "leader_chg": 10.0},
+        {"code": "hy2", "name": "家电", "chg": 1.2, "fund": None, "up": None,
+         "down": None, "up_ratio": None, "count": 40, "leader": "乙", "leader_chg": 3.0},
+    ], "concepts": []}
+    cands = review.pick_mainlines(sectors)
+    assert [c["name"] for c in cands] == ["摩托车"]
+    assert "缺资金/广度数据" in cands[0]["tags"]
+
+
+def test_collect_auto_degrades_when_eastmoney_unavailable(conn, monkeypatch):
+    monkeypatch.setattr(review, "fetch_indices", lambda: ([
+        {"code": "000001", "name": "上证指数", "price": 3600.0,
+         "change_pct": 0.5, "amount": 5e11}], "sina"))
+    monkeypatch.setattr(review, "fetch_us_indices", lambda: [])
+    monkeypatch.setattr(review, "fetch_breadth", lambda: {
+        "up": 3000, "down": 2400, "flat": 100, "total": 5500,
+        "up_ratio": 0.5455, "limit_up_est": 45, "limit_down_est": 8,
+        "source": "sina-hs_a"})
+    monkeypatch.setattr(review, "fetch_pools", lambda d: None)
+    monkeypatch.setattr(review, "fetch_sectors", lambda: {
+        "industries": [{"code": "hy1", "name": "半导体", "chg": 2.8, "fund": None,
+                        "up": None, "down": None, "up_ratio": None, "count": 80,
+                        "leader": "甲", "leader_chg": 10.0}],
+        "concepts": [], "losers": [], "errors": [], "source": "sina"})
+    auto = review.collect_auto(conn, date(2026, 12, 16))
+    notes = " ".join(auto["notes"])
+    assert "新浪全市场兜底" in notes
+    assert "估算" in notes
+    assert "新浪兜底口径" in notes
+    assert auto["step1"]["pools"]["estimated"] is True
+    assert auto["step1"]["pools"]["zt"] == 45
+    assert auto["step3"]["zt"] == 45 and auto["step3"]["zb_rate"] is None
+    assert auto["step2"]["candidates"][0]["name"] == "半导体"
+    assert auto["step3"]["temperature"]["score"] is not None

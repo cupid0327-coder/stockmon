@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0a0a0c">
 <title>STOCKMON — 年线破位监控</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ff5449' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 9L9 3l-3 9H2'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=3">
+<link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body>
 
@@ -92,16 +92,20 @@
       <span class="rail-num">02</span>
       <span class="rail-label">自选</span>
     </button>
-    <button class="rail-item" data-nav="logs">
+    <button class="rail-item" data-nav="review">
       <span class="rail-num">03</span>
+      <span class="rail-label">复盘</span>
+    </button>
+    <button class="rail-item" data-nav="logs">
+      <span class="rail-num">04</span>
       <span class="rail-label">日志</span>
     </button>
     <button class="rail-item" data-nav="guide">
-      <span class="rail-num">05</span>
+      <span class="rail-num">06</span>
       <span class="rail-label">说明</span>
     </button>
     <button class="rail-item admin-only" data-nav="admin" hidden>
-      <span class="rail-num">04</span>
+      <span class="rail-num">05</span>
       <span class="rail-label">管理</span>
     </button>
   </nav>
@@ -160,6 +164,172 @@
       </form>
 
       <div id="wl-list" class="wl-list"></div>
+    </section>
+
+    <!-- ============ REVIEW 每日复盘 ============ -->
+    <section class="panel" id="panel-review">
+      <div class="sec-head">
+        <span class="sec-num">03</span>
+        <h2 class="sec-title">每日复盘</h2>
+        <span class="sec-desc">五步法：看大盘 · 找主线 · 辨情绪 · 查持仓 · 写计划 —— 数据自动取、结论按规则给、计划由你拍板</span>
+      </div>
+
+      <div class="rv-bar">
+        <label class="rv-date">
+          <span class="ic" data-icon="clock"></span>
+          <input id="rv-date" type="date" aria-label="复盘日期">
+        </label>
+        <button id="rv-refresh" class="btn-magnetic sm" type="button">
+          <span class="ic" data-icon="refresh-cw"></span><span>重新取数</span>
+        </button>
+        <span id="rv-asof" class="rv-asof"></span>
+      </div>
+      <div id="rv-notes" class="rv-notes" hidden></div>
+      <div id="rv-overview" class="rv-overview"></div>
+
+      <!-- STEP 1 -->
+      <div class="rv-step">
+        <div class="rv-step-head">
+          <span class="rv-step-num">01</span>
+          <div class="rv-step-ttl">
+            <h3>看大盘</h3>
+            <p>指数涨跌 · 两市成交额 · 涨跌家数 · 涨停/跌停/炸板 → 档位规则判定</p>
+          </div>
+          <div id="rv-grade"></div>
+        </div>
+        <div id="rv-indices" class="rv-idx-grid"></div>
+        <div id="rv-us" class="rv-us-row"></div>
+        <div id="rv-breadth" class="rv-breadth"></div>
+        <div id="rv-step1-reasons" class="rv-reasons"></div>
+        <textarea id="rv-note-market" class="rv-note" data-note="market" rows="2"
+          placeholder="本步备注（可选）：量能变化、领涨/领跌方向、指数与情绪的背离……"></textarea>
+      </div>
+
+      <!-- STEP 2 -->
+      <div class="rv-step">
+        <div class="rv-step-head">
+          <span class="rv-step-num">02</span>
+          <div class="rv-step-ttl">
+            <h3>找主线</h3>
+            <p>板块涨跌与主力净流入 · 领涨股 · 上涨家数占比 → 主线候选（真伪看次日持续性）</p>
+          </div>
+          <div id="rv-mainline-count"></div>
+        </div>
+        <div id="rv-candidates" class="rv-cand-grid"></div>
+        <div id="rv-mainline-concl" class="rv-concl"></div>
+        <div class="rv-two-col">
+          <div class="rv-table-wrap">
+            <div class="rv-sub-head">行业板块 · 涨幅前 8</div>
+            <div id="rv-ind-table"></div>
+          </div>
+          <div class="rv-table-wrap">
+            <div class="rv-sub-head">概念板块 · 涨幅前 8</div>
+            <div id="rv-con-table"></div>
+          </div>
+        </div>
+        <div id="rv-losers" class="rv-losers"></div>
+        <textarea id="rv-note-mainline" class="rv-note" data-note="mainline" rows="2"
+          placeholder="本步备注（可选）：主线逻辑、龙头与梯队、是消息刺激还是资金持续流入……"></textarea>
+      </div>
+
+      <!-- STEP 3 -->
+      <div class="rv-step">
+        <div class="rv-step-head">
+          <span class="rv-step-num">03</span>
+          <div class="rv-step-ttl">
+            <h3>辨情绪</h3>
+            <p>涨停/跌停/炸板池 · 连板高度与梯队 · 昨日涨停今日表现 → 情绪温度（0–100）</p>
+          </div>
+          <div id="rv-temp-head"></div>
+        </div>
+        <div id="rv-temp" class="rv-temp"></div>
+        <div class="rv-two-col">
+          <div class="rv-table-wrap">
+            <div class="rv-sub-head">连板梯队</div>
+            <div id="rv-ladder" class="rv-ladder"></div>
+            <div id="rv-high" class="rv-high"></div>
+          </div>
+          <div class="rv-table-wrap">
+            <div class="rv-sub-head">昨日涨停 · 今日表现</div>
+            <div id="rv-prevzt"></div>
+          </div>
+        </div>
+        <div id="rv-pools" class="rv-pools"></div>
+        <div id="rv-step3-reasons" class="rv-reasons"></div>
+        <textarea id="rv-note-sentiment" class="rv-note" data-note="sentiment" rows="2"
+          placeholder="本步备注（可选）：情绪周期位置（冰点/修复/发酵/高潮/退潮）、亏钱效应来源……"></textarea>
+      </div>
+
+      <!-- STEP 4 -->
+      <div class="rv-step">
+        <div class="rv-step-head">
+          <span class="rv-step-num">04</span>
+          <div class="rv-step-ttl">
+            <h3>查持仓</h3>
+            <p>持仓 / 成本 / 买入逻辑 / 止损条件由你维护，行情与触发判定自动完成（并关联自选信号）</p>
+          </div>
+          <div id="rv-hold-summary"></div>
+        </div>
+        <form id="rv-hold-form" class="rv-hold-form" novalidate>
+          <div class="rv-hf-grid">
+            <label class="mf"><span>市场</span>
+              <select name="market">
+                <option value="cn_stock">A股</option>
+                <option value="us_stock">美股</option>
+                <option value="cn_index">A股指数</option>
+                <option value="us_index">美股指数</option>
+              </select></label>
+            <label class="mf"><span>代码</span>
+              <input name="code" type="text" placeholder="如 600519 / NVDA" autocomplete="off" spellcheck="false"></label>
+            <label class="mf"><span>成本价</span>
+              <input name="cost" type="number" step="0.001" min="0" placeholder="选填" autocomplete="off"></label>
+            <label class="mf"><span>止损价</span>
+              <input name="stop_loss" type="number" step="0.001" min="0" placeholder="选填" autocomplete="off"></label>
+            <label class="mf"><span>止盈价</span>
+              <input name="take_profit" type="number" step="0.001" min="0" placeholder="选填" autocomplete="off"></label>
+            <label class="mf rv-hf-thesis"><span>买入逻辑（一句话）</span>
+              <input name="thesis" type="text" placeholder="如：年线之上缩量回踩，跌破年线 3 日不收回则止损" autocomplete="off"></label>
+          </div>
+          <div class="email-actions">
+            <button id="rv-hold-add" class="btn-magnetic sm" type="submit"><span class="ic" data-icon="plus"></span><span>添加持仓</span></button>
+          </div>
+          <p id="rv-hold-msg" class="auth-error" hidden></p>
+        </form>
+        <div id="rv-holdings" class="rv-holdings"></div>
+        <textarea id="rv-note-holding" class="rv-note" data-note="holding" rows="2"
+          placeholder="本步备注（可选）：买入逻辑是否还成立、哪些票需要减仓/清仓……"></textarea>
+      </div>
+
+      <!-- STEP 5 -->
+      <div class="rv-step">
+        <div class="rv-step-head">
+          <span class="rv-step-num">05</span>
+          <div class="rv-step-ttl">
+            <h3>写计划</h3>
+            <p>观察变量与条件预案是决策，不是数据 —— 系统给出候选观察项，拍板必须你来</p>
+          </div>
+        </div>
+        <div id="rv-suggest" class="rv-suggest"></div>
+        <div class="rv-plan-grid">
+          <label class="rv-plan-f"><span>复盘小结</span>
+            <textarea id="rv-plan-summary" rows="3" placeholder="今天市场发生了什么？我做得对/错在哪？"></textarea></label>
+          <label class="rv-plan-f"><span>明日观察变量</span>
+            <textarea id="rv-plan-watch" rows="4" placeholder="每行一条：指数关键位、板块持续性、个股年线/止损位、量能……"></textarea></label>
+          <label class="rv-plan-f"><span>条件预案（如果…就…）</span>
+            <textarea id="rv-plan-if" rows="4" placeholder="每行一条：如果 XX 板块高开缩量，就不追；如果持仓跌破年线 3 日，就减半……"></textarea></label>
+        </div>
+        <div class="email-actions rv-plan-actions">
+          <button id="rv-plan-save" class="btn-magnetic sm" type="button"><span class="ic" data-icon="check"></span><span>保存今日复盘</span></button>
+          <span id="rv-plan-msg" class="rv-plan-msg" hidden></span>
+        </div>
+      </div>
+
+      <div class="sec-head">
+        <span class="sec-num">HIS</span>
+        <h2 class="sec-title">复盘历史</h2>
+        <span class="sec-desc">点击日期查看历史快照</span>
+      </div>
+      <div id="rv-history" class="rv-history"></div>
     </section>
 
     <!-- ============ DETAIL ============ -->
@@ -239,7 +409,7 @@
     <!-- ============ ADMIN ============ -->
     <section class="panel" id="panel-admin">
       <div class="sec-head">
-        <span class="sec-num">04</span>
+        <span class="sec-num">05</span>
         <h2 class="sec-title">用户管理</h2>
         <span class="sec-desc">新注册用户需在这里审核通过后才能登录</span>
       </div>
@@ -276,7 +446,7 @@
     <!-- ============ LOGS ============ -->
     <section class="panel" id="panel-logs">
       <div class="sec-head">
-        <span class="sec-num">03</span>
+        <span class="sec-num">04</span>
         <h2 class="sec-title">系统日志</h2>
         <span class="sec-desc">检测器每 5 分钟运行一次，仅在交易窗口内唤醒</span>
       </div>
@@ -286,7 +456,7 @@
     <!-- ============ GUIDE 指标说明 ============ -->
     <section class="panel" id="panel-guide">
       <div class="sec-head">
-        <span class="sec-num">05</span>
+        <span class="sec-num">06</span>
         <h2 class="sec-title">指标说明</h2>
         <span class="sec-desc">判定条件与检测器代码同源 · 界面各处徽章悬停可看速查释义</span>
       </div>
@@ -332,6 +502,16 @@
         </div>
 
         <div class="guide-sec">
+          <h3>每日复盘五步法（复盘页）</h3>
+          <div class="guide-row"><div class="guide-k">1 看大盘 · 档位</div><div class="guide-v">主要指数（上证/深证/创业板/沪深300）均涨幅：≥+1.5% 记 +2、≥+0.5% 记 +1、±0.5% 内 0、≤−0.5% 记 −1、≤−1.5% 记 −2；上涨家数占比：≥70% +2、≥55% +1、30%–45% −1、&lt;30% −2；涨停−跌停 ≥40 +1、≤−10 −1。总分 ≥4 <b>强势</b>、≥2 <b>偏强</b>、−1~1 <b>震荡</b>、−3~−2 <b>偏弱</b>、≤−4 <b>弱势</b>。广度缺失时只用指数判定并注明。</div></div>
+          <div class="guide-row"><div class="guide-k">2 找主线 · 候选</div><div class="guide-v">板块（行业/概念）同时满足 <b>涨幅 ≥2% + 主力净流入 &gt;0 + 上涨家数占比 ≥60%</b> 进入主线候选，按涨幅排序取前 6；与历史快照比对标记「连续 N 日」。新浪兜底口径无资金/广度字段时改按 <b>涨幅 ≥2.5%</b> 筛选并在标签注明「缺资金/广度数据」。真主线仍需次日看持续性。</div></div>
+          <div class="guide-row"><div class="guide-k">3 辨情绪 · 温度</div><div class="guide-v">50 为基准：涨停 ≥80 +15 / ≥60 +10 / ≥40 +5 / &lt;20 −10；跌停 0 +5 / 6–15 −8 / &gt;15 −15；炸板率 ≤20% +8 / ≤30% +4 / ≤40% −2 / &gt;40% −10；连板高度 ≥6 +10 / ≥4 +5 / 3 +2 / ≤2 −5；昨日涨停今日均涨 ≥3% +10 / ≥1% +5 / &lt;0 −8；上涨家数占比 ≥70% +8 / ≥55% +4 / &lt;45% −4 / &lt;30% −8。总分 0–100：≥80 <b>亢奋</b>、≥65 <b>活跃</b>、≥45 <b>中性</b>、≥30 <b>低迷</b>、&lt;30 <b>冰点</b>。</div></div>
+          <div class="guide-row"><div class="guide-k">4 查持仓</div><div class="guide-v">持仓、成本、止损/止盈价、买入逻辑由你在复盘页维护；系统自动拉现价算盈亏，<b>现价 ≤ 止损 → 触发止损</b>、<b>现价 ≥ 止盈 → 触发止盈</b>，并关联自选里的年线状态与止盈/加仓信号。买入逻辑是否还成立由你判断。</div></div>
+          <div class="guide-row"><div class="guide-k">5 写计划</div><div class="guide-v">系统按持仓止损位、自选破位/信号、主线候选、情绪档位生成「候选观察变量」；复盘小结、明日观察变量、条件预案（如果…就…）由你填写并按交易日存档。计划是决策，系统不替你拍板。</div></div>
+          <div class="guide-row"><div class="guide-k">数据来源与降级</div><div class="guide-v">指数：新浪→腾讯；涨跌家数：东财 clist→新浪全市场二分；板块：东财 clist→新浪板块；涨停/跌停/炸板池与昨日涨停表现：东财 push2ex（不可用时按全市场涨跌幅估算涨跌停家数，无连板/炸板数据）。任何一项缺失只降级对应区块并在页面顶部标注，不编造数据。每个交易日首次打开自动留档快照，历史日期可回看（含当时写下的计划）。</div></div>
+        </div>
+
+        <div class="guide-sec">
           <h3>数据口径</h3>
           <div class="guide-note">日K统一前复权（东财口径）；SOX 指数无原生数据时以 SMH 代理重标定并在来源中标注。量比与检测器同源。节假日按周末规则近似——法定节假日当天视为闭市，数据冻结、不产生误报。行情/分时在闭市时段显示最近交易日快照，开市自动恢复实时。检测器仅在交易窗口运行：A股与美股收盘后各一次收盘确认轮；所有破位状态以收盘价结算。本系统仅做状态监测与信号提醒，不构成投资建议。</div>
         </div>
@@ -345,6 +525,9 @@
     </button>
     <button class="tab" data-nav="watchlist">
       <span class="ic" data-icon="list"></span><span>自选</span>
+    </button>
+    <button class="tab" data-nav="review">
+      <span class="ic" data-icon="book-open"></span><span>复盘</span>
     </button>
     <button class="tab" data-nav="logs">
       <span class="ic" data-icon="terminal"></span><span>日志</span>
@@ -406,7 +589,7 @@
   </div>
 </div>
 
-<script src="/static/icons.js?v=3"></script>
-<script src="/static/app.js?v=3"></script>
+<script src="/static/icons.js?v=4"></script>
+<script src="/static/app.js?v=4"></script>
 </body>
 </html>

@@ -21,7 +21,8 @@ import pytest  # noqa: E402
 from webapp import config, db  # noqa: E402
 
 _TABLES = ("events", "instrument_status", "instruments", "sessions",
-           "users", "runs", "settings", "cache_blob")
+           "users", "runs", "settings", "cache_blob",
+           "review_holdings", "review_plans", "review_snapshots")
 
 
 @pytest.fixture(scope="session", autouse=True)

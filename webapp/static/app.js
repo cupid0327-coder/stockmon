@@ -1882,6 +1882,432 @@ async function loadRuns() {
     </div>`).join("");
 }
 
+/* ---------------- daily review（每日复盘五步法） ---------------- */
+let reviewState = null;
+let reviewDate = "";
+
+function fmtAmount(v) {
+  if (v == null || isNaN(v)) return "--";
+  const n = Number(v);
+  if (Math.abs(n) >= 1e12) return (n / 1e12).toFixed(2) + " 万亿";
+  if (Math.abs(n) >= 1e8) return (n / 1e8).toFixed(0) + " 亿";
+  if (Math.abs(n) >= 1e4) return (n / 1e4).toFixed(0) + " 万";
+  return n.toFixed(0);
+}
+function fmtFund(v) {
+  if (v == null || isNaN(v)) return "--";
+  const n = Number(v) / 1e8;
+  return (n > 0 ? "+" : "") + n.toFixed(2) + " 亿";
+}
+function rvStateClass(cls) {
+  return ({ danger: "danger", ok: "ok", sell: "sell", warn: "warn" })[cls] || "flat";
+}
+
+function rvOverviewHTML(d) {
+  const s1 = d.step1 || {}, s3 = d.step3 || {};
+  const g = s1.grade || {}, t = s3.temperature || {};
+  const tr = s1.turnover, pl = s1.pools || {};
+  const cands = (d.step2 && d.step2.candidates) || [];
+  const cards = [
+    { k: "大盘档位", v: g.label || "--", cls: g.cls || "flat",
+      sub: g.avg_chg != null ? `主要指数均涨跌 ${fmtSigned(g.avg_chg)}` : "" },
+    { k: "情绪温度", v: t.score != null ? String(t.score) : "--", cls: t.cls || "flat",
+      sub: t.label || "数据不足" },
+    { k: "两市成交额", v: tr ? fmtAmount(tr.total) : "--", cls: "flat",
+      sub: tr ? `沪 ${fmtAmount(tr.sh)} · 深 ${fmtAmount(tr.sz)}` : "指数行情不可用" },
+    { k: "涨停 / 跌停 / 炸板", v: pl.zt != null ? `${pl.zt} / ${pl.dt ?? "--"} / ${pl.zb ?? "--"}` : "--",
+      cls: "flat",
+      sub: pl.estimated ? "按全市场涨跌幅估算（无连板/炸板）"
+        : pl.zb_rate != null ? `炸板率 ${pl.zb_rate}% · 高度 ${pl.height} 板` : "涨停池数据不可用" },
+    { k: "主线候选", v: String(cands.length), cls: cands.length ? "up" : "flat",
+      sub: cands.length ? cands[0].name : "暂无板块满足条件" },
+  ];
+  return cards.map(c => `<div class="rv-ov-card">
+      <span class="rv-ov-k">${c.k}</span>
+      <b class="rv-ov-v rv-c-${c.cls}">${esc(c.v)}</b>
+      <span class="rv-ov-sub">${esc(c.sub)}</span>
+    </div>`).join("");
+}
+
+function rvIndicesHTML(indices) {
+  if (!indices || !indices.length) return `<div class="rv-empty">指数行情暂不可用</div>`;
+  return indices.map(i => {
+    const cls = chgClass(i.change_pct);
+    return `<div class="rv-idx">
+      <span class="rv-idx-name">${esc(i.name)}</span>
+      <b class="rv-idx-price num ${cls}">${fmtPrice(i.price)}</b>
+      <span class="rv-idx-chg num ${cls}">${fmtSigned(i.change_pct)}</span>
+      <span class="rv-idx-amt num">成交 ${fmtAmount(i.amount)}</span>
+    </div>`;
+  }).join("");
+}
+
+function rvBreadthHTML(b) {
+  if (!b) return `<div class="rv-empty">涨跌家数暂不可用（东财全市场接口不可达，稍后会自动重试或点「重新取数」）</div>`;
+  const n = Math.max(1, b.total);
+  const w = x => (x / n * 100).toFixed(1);
+  return `<div class="rv-breadth-head">
+      <span>上涨 <b class="num up">${b.up}</b></span>
+      <span>平盘 <b class="num flat">${b.flat}</b></span>
+      <span>下跌 <b class="num down">${b.down}</b></span>
+      <span class="rv-breadth-total">全市场 ${b.total} 只 · 上涨占比 ${(b.up_ratio * 100).toFixed(1)}%</span>
+    </div>
+    <div class="rv-breadth-bar">
+      <i class="rv-b-up" style="width:${w(b.up)}%"></i><i class="rv-b-flat" style="width:${w(b.flat)}%"></i><i class="rv-b-down" style="width:${w(b.down)}%"></i>
+    </div>`;
+}
+
+function rvReasonsHTML(reasons) {
+  if (!reasons || !reasons.length) return "";
+  return `<ul class="rv-reason-list">${reasons.map(r => `<li>${esc(r)}</li>`).join("")}</ul>`;
+}
+
+function rvCandidatesHTML(cands) {
+  if (!cands || !cands.length) {
+    return `<div class="rv-empty">暂无板块进入主线候选（筛选口径见下方结论）</div>`;
+  }
+  return cands.map(c => `<div class="rv-cand">
+      <div class="rv-cand-top">
+        <span class="rv-cand-kind">${esc(c.kind)}</span>
+        <b class="rv-cand-name">${esc(c.name)}</b>
+        <span class="rv-cand-chg num up">${fmtSigned(c.chg)}</span>
+      </div>
+      <div class="rv-cand-meta">
+        <span>主力 <b class="num ${c.fund == null ? "flat" : c.fund > 0 ? "up" : "down"}">${c.fund == null ? "--" : fmtFund(c.fund)}</b></span>
+        <span>${c.up != null ? `涨/跌 <b class="num">${c.up}/${c.down}</b>` : (c.count != null ? `成分 <b class="num">${c.count}</b> 家` : "涨/跌 <b>--</b>")}</span>
+        <span>领涨 <b>${esc(c.leader || "--")}</b>${c.leader_chg != null ? ` <i class="num up">${fmtSigned(c.leader_chg)}</i>` : ""}</span>
+      </div>
+      <div class="rv-tags">${(c.tags || []).map(t => `<span class="rv-tag">${esc(t)}</span>`).join("")}</div>
+    </div>`).join("");
+}
+
+function rvBoardTableHTML(items, emptyText) {
+  if (!items || !items.length) return `<div class="rv-empty">${esc(emptyText || "板块数据暂不可用")}</div>`;
+  const head = `<div class="rv-tr rv-th">
+      <span class="rv-td-name">板块</span><span class="rv-td">涨跌</span>
+      <span class="rv-td">主力净流入</span><span class="rv-td">涨/跌家数</span>
+      <span class="rv-td rv-td-leader">领涨股</span></div>`;
+  return `<div class="rv-tbl">${head}${items.map(b => `<div class="rv-tr">
+      <span class="rv-td-name">${esc(b.name)}</span>
+      <span class="rv-td num ${chgClass(b.chg)}">${fmtSigned(b.chg)}</span>
+      <span class="rv-td num ${b.fund == null ? "flat" : b.fund > 0 ? "up" : b.fund < 0 ? "down" : "flat"}">${b.fund == null ? "--" : fmtFund(b.fund)}</span>
+      <span class="rv-td num">${b.up != null ? `${b.up}/${b.down}` : (b.count != null ? `${b.count} 家` : "--")}</span>
+      <span class="rv-td rv-td-leader">${esc(b.leader || "--")}</span>
+    </div>`).join("")}</div>`;
+}
+
+function rvTempHTML(t) {
+  if (!t || t.score == null) {
+    return `<div class="rv-empty">${esc((t && t.reasons && t.reasons[0]) || "情绪数据暂不可用")}</div>`;
+  }
+  const s = Math.max(0, Math.min(100, Number(t.score)));
+  return `<div class="rv-temp-score">
+      <b class="num rv-c-${t.cls}">${s}</b><span>/ 100</span>
+      <span class="rv-pill rv-${t.cls}">${esc(t.label)}</span>
+    </div>
+    <div class="rv-temp-track">
+      <i class="rv-temp-mark" style="left:${s}%"></i>
+    </div>
+    <div class="rv-temp-scale"><span>0 冰点</span><span>30</span><span>45 中性</span><span>65 活跃</span><span>80 亢奋</span><span>100</span></div>`;
+}
+
+function rvLadderHTML(step3) {
+  const ladder = step3.ladder || [];
+  if (!ladder.length) return `<div class="rv-empty">暂无连板数据</div>`;
+  return `<div class="rv-ladder-row">${ladder.map(x => `<span class="rv-ladder-item"><b class="num">${x.lbc} 板</b><i>× ${x.count}</i></span>`).join("")}</div>`;
+}
+
+function rvHighHTML(high) {
+  if (!high || !high.length) return `<div class="rv-sub-note">无 3 板及以上高位股</div>`;
+  return `<div class="rv-chips">${high.map(h => `<span class="rv-chip"><b>${esc(h.name)}</b><i class="num up">${h.lbc} 板</i>${h.industry ? `<em>${esc(h.industry)}</em>` : ""}</span>`).join("")}</div>`;
+}
+
+function rvPrevZtHTML(p) {
+  if (!p) return `<div class="rv-empty">昨日涨停数据暂不可用</div>`;
+  const cls = chgClass(p.avg_chg);
+  const samples = (p.samples || []).map(s => `<span class="rv-chip"><b>${esc(s.name)}</b><i class="num ${chgClass(s.chg)}">${s.chg == null ? "--" : fmtSigned(s.chg)}</i></span>`).join("");
+  return `<div class="rv-pz-stats">
+      <div><small>平均涨幅</small><b class="num ${cls}">${fmtSigned(p.avg_chg)}</b></div>
+      <div><small>上涨占比</small><b class="num">${(p.up_ratio * 100).toFixed(0)}%</b></div>
+      <div><small>晋级率</small><b class="num">${p.promote_rate}%</b><i>${p.promote}/${p.count}</i></div>
+    </div>
+    <div class="rv-chips">${samples}</div>
+    <div class="rv-sub-note">昨日（${esc(p.date)}）涨停 ${p.count} 家今日表现 · 晋级率 = 今日继续涨停数 / 昨日涨停数</div>`;
+}
+
+function rvPoolsHTML(step3) {
+  const zt = step3.zt_top || [], dt = step3.dt_top || [];
+  const chips = (arr, suffix) => arr.length
+    ? arr.map(x => `<span class="rv-chip"><b>${esc(x.name)}</b><i class="num">${suffix(x)}</i>${x.industry ? `<em>${esc(x.industry)}</em>` : ""}</span>`).join("")
+    : `<span class="rv-sub-note">暂无</span>`;
+  return `<div class="rv-pool-grid">
+      <div class="rv-table-wrap"><div class="rv-sub-head">涨停池 · 高位优先</div><div class="rv-chips">${chips(zt, x => `${x.lbc} 板`)}</div></div>
+      <div class="rv-table-wrap"><div class="rv-sub-head">跌停池</div><div class="rv-chips">${chips(dt, x => (x.days > 1 ? `${x.days} 连跌` : "跌停"))}</div></div>
+    </div>`;
+}
+
+function rvHoldingsHTML(holdings) {
+  if (!holdings.length) {
+    return `<div class="rv-empty">还没有持仓 —— 添加后自动拉取行情、计算盈亏并判定止损/止盈触发</div>`;
+  }
+  return holdings.map(h => {
+    const c = chgClass(h.change_pct);
+    const pnlCls = h.pnl_pct == null ? "flat" : (h.pnl_pct > 0 ? "up" : h.pnl_pct < 0 ? "down" : "flat");
+    const w = h.watch || {};
+    const sub = [
+      h.thesis ? esc(h.thesis) : "",
+      w.status_label ? `自选：${esc(w.status_label)}` : "",
+      w.sell_signal ? `止盈信号 ${esc(w.sell_signal)}` : "",
+      w.buy_signal ? `加仓信号 ${esc(w.buy_signal)}` : "",
+    ].filter(Boolean).join(" · ");
+    return `<div class="rv-hold" data-hid="${h.id}">
+      <div class="rv-hold-main">
+        <div class="rv-hold-id">
+          <span class="item-name">${esc(h.name)}</span>
+          <span class="item-code">${esc(h.code)}${sub ? " · " + sub : ""}</span>
+        </div>
+        <div class="rv-hold-cell rv-hc-price"><small>现价</small><b class="num ${c}">${fmtPrice(h.price)}</b><i class="num ${c}">${fmtSigned(h.change_pct)}</i></div>
+        <div class="rv-hold-cell rv-hc-cost"><small>成本</small><b class="num">${fmtPrice(h.cost)}</b><i class="num ${pnlCls}">${h.pnl_pct == null ? "--" : fmtSigned(h.pnl_pct)}</i></div>
+        <div class="rv-hold-cell rv-hc-sl"><small>止损 / 止盈</small><b class="num">${fmtPrice(h.stop_loss)}</b><i class="num mut">${fmtPrice(h.take_profit)}</i></div>
+        <div class="rv-hold-state">
+          <span class="rv-state rv-st-${rvStateClass(h.state_cls)}">${esc(h.state)}</span>
+          ${h.stop_dist_pct != null ? `<span class="rv-sub-note num">距止损 ${fmtSigned(h.stop_dist_pct)}</span>` : ""}
+        </div>
+        <div class="rv-hold-ops">
+          <button class="icon-btn" type="button" data-rv-edit="${h.id}" title="编辑条件" aria-label="编辑条件"><span class="ic">${iconSvg("chevron-down")}</span></button>
+          <button class="icon-btn" type="button" data-rv-del="${h.id}" title="删除持仓" aria-label="删除持仓"><span class="ic">${iconSvg("trash-2")}</span></button>
+        </div>
+      </div>
+      <form class="rv-hold-edit" data-edit-form="${h.id}" hidden>
+        <label class="mf"><span>成本价</span><input name="cost" type="number" step="0.001" min="0" value="${h.cost ?? ""}"></label>
+        <label class="mf"><span>止损价</span><input name="stop_loss" type="number" step="0.001" min="0" value="${h.stop_loss ?? ""}"></label>
+        <label class="mf"><span>止盈价</span><input name="take_profit" type="number" step="0.001" min="0" value="${h.take_profit ?? ""}"></label>
+        <label class="mf rv-hf-thesis"><span>买入逻辑</span><input name="thesis" type="text" value="${esc(h.thesis || "")}"></label>
+        <label class="mf"><span>备注</span><input name="note" type="text" value="${esc(h.note || "")}"></label>
+        <button class="btn-magnetic sm" type="submit"><span>保存</span></button>
+      </form>
+    </div>`;
+  }).join("");
+}
+
+function rvSuggestHTML(list) {
+  if (!list || !list.length) {
+    return `<div class="rv-empty">暂无候选观察项（添加持仓或自选后会按年线 / 止损位自动生成）</div>`;
+  }
+  return `<div class="rv-sub-head">候选观察变量（系统按持仓 / 自选 / 主线生成，可复制到下方计划）</div>
+    <ul class="rv-suggest-list">${list.map(s => `<li>${esc(s)}</li>`).join("")}</ul>`;
+}
+
+function rvHistoryHTML(items, cur) {
+  if (!items || !items.length) return `<div class="rv-empty">暂无历史复盘快照 —— 每个交易日首次打开复盘会自动留档</div>`;
+  return items.map(it => `<button type="button" class="rv-hist-item${it.date === cur ? " is-active" : ""}" data-rv-date="${esc(it.date)}">
+      <b class="num">${esc(it.date)}</b>
+      <span>大盘 ${esc(it.market_grade || "--")}</span>
+      <span>情绪 ${it.sentiment_score ?? "--"}${it.sentiment_label ? " " + esc(it.sentiment_label) : ""}</span>
+      <i>${it.has_plan ? "已写计划" : "未写计划"}</i>
+    </button>`).join("");
+}
+
+function renderReview(d) {
+  const s1 = d.step1 || {}, s2 = d.step2 || {}, s3 = d.step3 || {}, s4 = d.step4 || {}, s5 = d.step5 || {};
+  const dt = $("#rv-date");
+  if (d.date) { dt.value = d.date; dt.max = d.date; }
+  $("#rv-asof").textContent = d.asof ? `数据截至 ${d.asof}${d.cached ? " · 快照" : " · 刚刚更新"}` : "";
+  const notes = $("#rv-notes");
+  if (d.notes && d.notes.length) {
+    notes.hidden = false;
+    notes.innerHTML = d.notes.map(n => `<span>${esc(n)}</span>`).join("");
+  } else notes.hidden = true;
+  $("#rv-overview").innerHTML = rvOverviewHTML(d);
+
+  const g = s1.grade || {};
+  $("#rv-grade").innerHTML = `<span class="rv-pill rv-pill-lg rv-${g.cls || "flat"}">${esc(g.label || "--")}</span>`;
+  $("#rv-indices").innerHTML = rvIndicesHTML(s1.indices);
+  $("#rv-us").innerHTML = (s1.us_indices || []).length
+    ? `<span class="rv-us-cap">美股隔夜</span>` + s1.us_indices.map(i => `<span class="rv-us-item"><em>${esc(i.name)}</em><b class="num">${fmtPrice(i.price)}</b><i class="num ${chgClass(i.change_pct)}">${fmtSigned(i.change_pct)}</i></span>`).join("")
+    : "";
+  $("#rv-breadth").innerHTML = rvBreadthHTML(s1.breadth);
+  $("#rv-step1-reasons").innerHTML = rvReasonsHTML(g.reasons);
+
+  const cands = s2.candidates || [];
+  $("#rv-mainline-count").innerHTML = `<span class="rv-pill rv-pill-lg rv-${cands.length ? "up" : "flat"}">${cands.length} 个候选</span>`;
+  $("#rv-candidates").innerHTML = rvCandidatesHTML(cands);
+  $("#rv-mainline-concl").textContent = s2.conclusion || "";
+  $("#rv-ind-table").innerHTML = rvBoardTableHTML((s2.industries || []).slice(0, 8), "行业板块数据暂不可用");
+  $("#rv-con-table").innerHTML = rvBoardTableHTML((s2.concepts || []).slice(0, 8), "概念板块数据暂不可用");
+  $("#rv-losers").innerHTML = (s2.losers || []).length
+    ? `<span class="rv-us-cap">领跌行业</span>` + s2.losers.map(b => `<span class="rv-chip"><b>${esc(b.name)}</b><i class="num ${chgClass(b.chg)}">${fmtSigned(b.chg)}</i></span>`).join("")
+    : "";
+
+  const t = s3.temperature || {};
+  $("#rv-temp-head").innerHTML = `<span class="rv-pill rv-pill-lg rv-${t.cls || "flat"}">${esc(t.label || "--")}${t.score != null ? " · " + t.score : ""}</span>`;
+  $("#rv-temp").innerHTML = rvTempHTML(t);
+  $("#rv-ladder").innerHTML = rvLadderHTML(s3);
+  $("#rv-high").innerHTML = rvHighHTML(s3.high);
+  $("#rv-prevzt").innerHTML = rvPrevZtHTML(s3.prev_zt);
+  $("#rv-pools").innerHTML = rvPoolsHTML(s3);
+  $("#rv-step3-reasons").innerHTML = rvReasonsHTML(t.reasons);
+
+  const hs = s4.summary || {};
+  $("#rv-hold-summary").innerHTML = hs.count
+    ? `<span class="rv-pill rv-pill-lg rv-${hs.stopped ? "danger" : "flat"}">${hs.count} 只 · 止损 ${hs.stopped} · 止盈 ${hs.target}</span>`
+    : "";
+  $("#rv-holdings").innerHTML = rvHoldingsHTML(s4.holdings || []);
+
+  $("#rv-suggest").innerHTML = rvSuggestHTML(s5.suggestions);
+  const plan = s5.plan || {};
+  $("#rv-plan-summary").value = plan.summary || "";
+  $("#rv-plan-watch").value = plan.watch_items || "";
+  $("#rv-plan-if").value = plan.if_then || "";
+  const pn = plan.notes || {};
+  $$("#panel-review [data-note]").forEach(el => { el.value = pn[el.dataset.note] || ""; });
+}
+
+async function loadReview(refresh = false) {
+  const q = new URLSearchParams();
+  if (reviewDate) q.set("date", reviewDate);
+  if (refresh) q.set("refresh", "1");
+  const data = await api("/api/review" + (q.toString() ? "?" + q.toString() : ""));
+  reviewState = data;
+  reviewDate = data.date;
+  renderReview(data);
+  loadReviewHistory();
+}
+
+async function loadReviewHistory() {
+  try {
+    const r = await api("/api/review/history?limit=30");
+    $("#rv-history").innerHTML = rvHistoryHTML(r.items || [], reviewDate);
+  } catch (_) { /* 历史加载失败不阻塞当前复盘 */ }
+}
+
+async function saveReviewPlan() {
+  const msg = $("#rv-plan-msg");
+  msg.hidden = true;
+  const notes = {};
+  $$("#panel-review [data-note]").forEach(el => { notes[el.dataset.note] = el.value; });
+  const body = {
+    date: reviewDate,
+    summary: $("#rv-plan-summary").value,
+    watch_items: $("#rv-plan-watch").value,
+    if_then: $("#rv-plan-if").value,
+    notes,
+  };
+  try {
+    await api("/api/review/plan", { method: "PUT", body });
+    msg.textContent = "已保存";
+    msg.classList.add("ok");
+    msg.hidden = false;
+    loadReviewHistory();
+    setTimeout(() => { msg.hidden = true; }, 2600);
+  } catch (e) {
+    msg.textContent = e.message;
+    msg.classList.remove("ok");
+    msg.hidden = false;
+  }
+}
+
+function initReview() {
+  const panel = $("#panel-review");
+  if (!panel) return;
+  $("#rv-refresh").addEventListener("click", async () => {
+    const btn = $("#rv-refresh");
+    btn.classList.add("busy");
+    try { await loadReview(true); toast("已重新取数"); }
+    catch (e) { toast(e.message, true); }
+    finally { setTimeout(() => btn.classList.remove("busy"), 450); }
+  });
+  $("#rv-date").addEventListener("change", e => {
+    const v = e.target.value;
+    if (!v) return;
+    reviewDate = v;
+    loadReview().catch(err => {
+      toast(err.message, true);
+      reviewDate = reviewState ? reviewState.date : "";
+      if (reviewState) renderReview(reviewState);
+    });
+  });
+  $("#rv-plan-save").addEventListener("click", saveReviewPlan);
+  $("#rv-hold-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const msg = $("#rv-hold-msg");
+    msg.hidden = true;
+    const fd = new FormData(e.target);
+    const num = k => { const v = String(fd.get(k) || "").trim(); return v === "" ? null : Number(v); };
+    const body = {
+      market: fd.get("market") || "cn_stock",
+      code: String(fd.get("code") || "").trim(),
+      cost: num("cost"), stop_loss: num("stop_loss"), take_profit: num("take_profit"),
+      thesis: String(fd.get("thesis") || "").trim(),
+    };
+    if (!body.code) { msg.textContent = "请填写代码"; msg.hidden = false; return; }
+    const btn = $("#rv-hold-add");
+    btn.disabled = true;
+    try {
+      await api("/api/review/holdings", { method: "POST", body });
+      e.target.reset();
+      await loadReview();
+      toast("已添加持仓");
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.hidden = false;
+    } finally { btn.disabled = false; }
+  });
+  panel.addEventListener("click", async e => {
+    const hist = e.target.closest("[data-rv-date]");
+    if (hist) {
+      reviewDate = hist.dataset.rvDate;
+      loadReview().catch(err => toast(err.message, true));
+      return;
+    }
+    const edit = e.target.closest("[data-rv-edit]");
+    if (edit) {
+      const form = $(".rv-hold-edit", edit.closest(".rv-hold"));
+      if (form) form.hidden = !form.hidden;
+      return;
+    }
+    const del = e.target.closest("[data-rv-del]");
+    if (del) {
+      const row = del.closest(".rv-hold");
+      if (!del.classList.contains("arm")) {
+        del.classList.add("arm");
+        del.innerHTML = `<span class="ic">${iconSvg("check")}</span>`;
+        setTimeout(() => {
+          if (del.isConnected) {
+            del.classList.remove("arm");
+            del.innerHTML = `<span class="ic">${iconSvg("trash-2")}</span>`;
+          }
+        }, 2600);
+        return;
+      }
+      row.classList.add("removing");
+      try {
+        await api(`/api/review/holdings/${del.dataset.rvDel}`, { method: "DELETE" });
+        toast("已删除持仓");
+        await loadReview();
+      } catch (err) { toast(err.message, true); row.classList.remove("removing"); }
+    }
+  });
+  panel.addEventListener("submit", async e => {
+    const form = e.target.closest("[data-edit-form]");
+    if (!form) return;
+    e.preventDefault();
+    const fd = new FormData(form);
+    const num = k => { const v = String(fd.get(k) || "").trim(); return v === "" ? null : Number(v); };
+    try {
+      await api(`/api/review/holdings/${form.dataset.editForm}`, {
+        method: "PATCH",
+        body: {
+          cost: num("cost"), stop_loss: num("stop_loss"), take_profit: num("take_profit"),
+          thesis: String(fd.get("thesis") || "").trim(), note: String(fd.get("note") || "").trim(),
+        },
+      });
+      toast("已保存");
+      await loadReview();
+    } catch (err) { toast(err.message, true); }
+  });
+}
+
 /* ---------------- routing ---------------- */
 let currentNav = "dashboard";
 function nav(name) {
@@ -1896,6 +2322,7 @@ function nav(name) {
   $$(".rail-item, .tab").forEach(b => b.classList.toggle("is-active", b.dataset.nav === name));
   if (name === "dashboard") { loadDashboard(); loadEvents(); }
   if (name === "watchlist") loadWatchlist();
+  if (name === "review") loadReview().catch(e => toast(e.message, true));
   if (name === "logs") loadRuns();
   if (name === "admin") { loadAdmin(); loadMailSettings(); }
   history.replaceState(null, "", "#/" + name);
@@ -1913,7 +2340,7 @@ function openDetail(id) {
 function initNav() {
   $$("[data-nav]").forEach(b => b.addEventListener("click", () => nav(b.dataset.nav)));
   const h = (location.hash || "").replace("#/", "");
-  if (["dashboard", "watchlist", "logs", "guide"].includes(h)) nav(h);
+  if (["dashboard", "watchlist", "review", "logs", "guide"].includes(h)) nav(h);
 }
 
 /* ---------------- change password ---------------- */
@@ -1994,7 +2421,7 @@ async function boot() {
   const isAdmin = me && me.role === "admin";
   $$(".admin-only").forEach(el => { el.hidden = !isAdmin; });
   syncRunOnce();   /* 「立即检测」按钮只在管理员登录时出现 */
-  const valid = ["dashboard", "watchlist", "logs", "guide", ...(isAdmin ? ["admin"] : [])];
+  const valid = ["dashboard", "watchlist", "review", "logs", "guide", ...(isAdmin ? ["admin"] : [])];
   currentNav = valid.includes(h) ? h : "dashboard";
   $$(".panel").forEach(p => p.classList.remove("is-active"));
   $(`#panel-${dm ? "detail" : currentNav}`).classList.add("is-active");
@@ -2003,6 +2430,7 @@ async function boot() {
   startIntraday();
   await Promise.all([loadDashboard(), loadEvents()]).catch(e => toast(e.message, true));
   if (currentNav === "watchlist") loadWatchlist();
+  if (currentNav === "review") loadReview().catch(e => toast(e.message, true));
   if (currentNav === "logs") loadRuns();
   if (currentNav === "admin") loadAdmin();
   if (currentNav === "admin") loadMailSettings();
@@ -2064,6 +2492,7 @@ async function refreshCurrent() {
   }
   else if (currentNav === "dashboard") await Promise.all([loadDashboard(), loadEvents()]);
   else if (currentNav === "watchlist") await loadWatchlist();
+  else if (currentNav === "review") await loadReview();
   else if (currentNav === "admin") await loadAdmin();
   else if (currentNav === "guide") { /* 静态说明页，无需刷新 */ }
   else await loadRuns();
@@ -2106,6 +2535,7 @@ initAuth();
 initNav();
 initAddForm();
 initChrome();
+initReview();
 initMailSettings();
 initPassword();
 renderChips();
