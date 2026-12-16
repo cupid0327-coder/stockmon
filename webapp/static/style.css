@@ -291,6 +291,7 @@ svg { display: block; }
 .hero-title .hl-up { color: var(--up); }
 .hero-title .hl-down { color: var(--down); }
 .hero-title .hl-warn { color: var(--warn); }
+.hero-title .hl-mut { color: var(--mut); }
 .hero-sub { margin-top: 10px; color: var(--ink-dim); font-size: 14px; letter-spacing: .06em; }
 
 .sec-head { display: flex; align-items: baseline; gap: 16px; margin: clamp(26px, 4vw, 46px) 0 6px; flex-wrap: wrap; }
@@ -342,6 +343,10 @@ svg { display: block; }
 .badge .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
 .badge-above { color: var(--ink-dim); }
 .badge-above .dot { background: var(--ok); }
+/* 年线下方·待确认：中性态，不抢警示色（真正 day1/有效破位才高亮） */
+.badge-muted { color: var(--mut); border-color: rgba(234, 231, 224, .14); }
+.badge-muted .dot { background: var(--mut); }
+.item-gap { display: block; margin-top: 4px; font-size: 11px; color: var(--mut); letter-spacing: .02em; }
 .badge-pending { color: var(--warn); border-color: rgba(255,178,36,.4); }
 .badge-pending .dot { background: var(--warn); animation: pulse 2s infinite; }
 .badge-day { color: var(--warn); border-color: rgba(255,178,36,.55); background: rgba(255,178,36,.07); }

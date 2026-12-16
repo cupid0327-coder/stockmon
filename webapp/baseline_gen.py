@@ -74,6 +74,68 @@ def _em_quote(secid):
         return None
 
 
+def _cn_quote_meta(secid):
+    """A股/指数 {name, price}：东财 ulist → 腾讯 qt → 雪球 quote。
+    东财被拒时 resolve() 仍能解析代码（否则新增自选直接失败）。"""
+    try:
+        q = _em_quote(secid)
+        if q and q.get("name"):
+            return q
+    except Exception:
+        pass
+    mkt, code = secid.split(".", 1)
+    tsym = ("sh" if mkt == "1" else
+            ("bj" if code.startswith(("8", "4", "9")) else "sz")) + code
+    try:
+        raw = _fetch("https://qt.gtimg.cn/q=" + tsym,
+                     {"User-Agent": UA}).decode("gbk", "replace")
+        m = re.search(r'="([^"]*)"', raw)
+        f = m.group(1).split("~") if m else []
+        if len(f) > 3 and f[1]:
+            return {"name": f[1], "price": _f(f[3])}
+    except Exception:
+        pass
+    try:
+        raw = _xueqiu_opener().open(urllib.request.Request(
+            "https://stock.xueqiu.com/v5/stock/quote.json?symbol="
+            + urllib.parse.quote(tsym.upper()), headers={"User-Agent": UA}),
+            timeout=10).read().decode("utf-8", "replace")
+        q = (json.loads(raw).get("data") or {}).get("quote") or {}
+        if q.get("name"):
+            return {"name": q["name"], "price": _f(q.get("current"))}
+    except Exception:
+        pass
+    return None
+
+
+def _us_quote_meta(sym):
+    """东财不可达时解析美股代码 → (name, 市场前缀 105/106/107)；失败 None。
+    腾讯 qt 的代码后缀 .OQ=NASDAQ / .N=NYSE；雪球 quote 的 exchange 字段同理。"""
+    try:
+        raw = _fetch("https://qt.gtimg.cn/q=us" + sym,
+                     {"User-Agent": UA}).decode("gbk", "replace")
+        m = re.search(r'="([^"]*)"', raw)
+        f = m.group(1).split("~") if m else []
+        if len(f) > 3 and f[1]:
+            suffix = str(f[2] or "").upper()
+            prefix = "105" if suffix.endswith(".OQ") else "106"
+            return f[1], prefix
+    except Exception:
+        pass
+    try:
+        raw = _xueqiu_opener().open(urllib.request.Request(
+            "https://stock.xueqiu.com/v5/stock/quote.json?symbol="
+            + urllib.parse.quote(sym), headers={"User-Agent": UA}),
+            timeout=10).read().decode("utf-8", "replace")
+        q = (json.loads(raw).get("data") or {}).get("quote") or {}
+        if q.get("name"):
+            ex = str(q.get("exchange") or "").upper()
+            return q["name"], ("105" if "NASDAQ" in ex else "106")
+    except Exception:
+        pass
+    return None
+
+
 def em_klines(secid, days=430):
     """Daily bars (forward-adjusted) as [{date, open, close, high, low}]."""
     end = datetime.now(timezone.utc).astimezone()
@@ -372,7 +434,9 @@ def xueqiu_daily(symbol, bars=320):
     bjtz = _tz(_td2(hours=8))
     for it in items:
         try:
-            ts, close, vol = it[0], float(it[2]), float(it[1] or 0)
+            # 雪球列序：timestamp, volume, open, high, low, close, ...
+            # （it[2] 是开盘价不是收盘价，用错会把 MA250/MACD 算成开盘均线）
+            ts, close, vol = it[0], float(it[5]), float(it[1] or 0)
             out.append({"date": datetime.fromtimestamp(ts / 1000, bjtz).strftime("%Y-%m-%d"),
                         "close": close, "volume": vol})
         except (ValueError, TypeError, IndexError):
@@ -381,6 +445,62 @@ def xueqiu_daily(symbol, bars=320):
     if len(out) < 30:
         raise BaselineError(f"雪球 {symbol} 数据不足（{len(out)}根）")
     return out
+
+
+# 雪球分时 symbol：美股指数用点号前缀（^SOX → .SOX，^GSPC → .INX）
+_XQ_INTRA_SYM = {"^SOX": ".SOX", "^DJI": ".DJI", "^IXIC": ".IXIC",
+                 "^GSPC": ".INX"}
+
+
+def xueqiu_intraday_symbol(secid):
+    """secid → 雪球分时 symbol；无对应返回 None。
+    覆盖 A股/指数（1.600000 → SH600000）、美股个股（105.NVDA → NVDA）、
+    美股指数（100.DJIA → .DJI）、YAHOO:^SOX → .SOX。"""
+    secid = str(secid or "")
+    if secid.startswith("YAHOO:"):
+        return _XQ_INTRA_SYM.get(secid.split(":", 1)[1])
+    if "." not in secid:
+        return None
+    mkt, code = secid.split(".", 1)
+    if mkt == "1":
+        return "SH" + code
+    if mkt == "0":
+        return ("BJ" if code.startswith(("8", "4", "9")) else "SZ") + code
+    if mkt in ("100", "105", "106", "107"):
+        return {"DJIA": ".DJI", "IXIC": ".IXIC",
+                "SPX": ".INX", "INX": ".INX"}.get(code, code)
+    return None
+
+
+def xueqiu_intraday(symbol):
+    """雪球当日分时（东财 trends2 被拒时的备用源，覆盖 A股/美股/美股指数）：
+    {points: [[HH:MM, price]...], preClose, date, source: 'xueqiu'}。"""
+    url = ("https://stock.xueqiu.com/v5/stock/chart/minute.json?symbol="
+           + urllib.parse.quote(symbol) + "&period=1d")
+    raw = _xueqiu_opener().open(urllib.request.Request(
+        url, headers={"User-Agent": UA}), timeout=12).read().decode("utf-8", "replace")
+    data = (json.loads(raw).get("data") or {})
+    items = data.get("items") or []
+    if not items:
+        raise BaselineError(f"雪球分时无数据：{symbol}")
+    tz = _zone("Asia/Shanghai", 480) if symbol.startswith(("SH", "SZ", "BJ")) else ET
+    last_day = datetime.fromtimestamp(items[-1]["timestamp"] / 1000, tz).strftime("%Y-%m-%d")
+    pts = []
+    for it in items:
+        try:
+            ts, pr = it.get("timestamp"), float(it.get("current"))
+        except (TypeError, ValueError):
+            continue
+        if ts is None or pr <= 0:
+            continue
+        dt = datetime.fromtimestamp(ts / 1000, tz)
+        if dt.strftime("%Y-%m-%d") != last_day:   # 偶有跨日残留，只留最后一个交易日
+            continue
+        pts.append([dt.strftime("%H:%M"), pr])
+    if not pts:
+        raise BaselineError(f"雪球分时点数为 0：{symbol}")
+    return {"points": pts, "preClose": _f(data.get("last_close")),
+            "date": last_day, "source": "xueqiu"}
 
 
 def compute_baseline(secid=None, yahoo_symbol=None, tencent_symbol=None,
@@ -471,7 +591,7 @@ def _resolve_cn_stock(code):
         sina, secid = "sz" + code, "0." + code
     else:
         raise BaselineError("暂不支持该板（北交所等）：仅支持 60x/00x/30x")
-    q = _em_quote(secid)
+    q = _cn_quote_meta(secid)
     if not q or not q["name"]:
         raise BaselineError(f"未在东方财富找到该代码：{code}")
     return {"code": code, "name": q["name"], "sina_code": sina, "secid": secid,
@@ -491,11 +611,20 @@ def _resolve_us_stock(code):
     if not re.match(r"^[A-Z.]{1,6}$", sym):
         raise BaselineError("美股代码应为 1-6 位字母，如 NVDA")
     for prefix in ("105", "106", "107"):  # NASDAQ / NYSE / AMEX
-        q = _em_quote(f"{prefix}.{sym}")
+        try:
+            q = _em_quote(f"{prefix}.{sym}")
+        except Exception:
+            q = None
         if q and q["name"]:
             return {"code": sym, "name": q["name"],
                     "sina_code": "gb_" + sym.lower(),
                     "secid": f"{prefix}.{sym}", "volume_waived": 0}
+    # 东财不可达 → 腾讯 qt / 雪球 quote 解析（否则新增美股自选直接失败）
+    meta = _us_quote_meta(sym)
+    if meta:
+        name, prefix = meta
+        return {"code": sym, "name": name, "sina_code": "gb_" + sym.lower(),
+                "secid": f"{prefix}.{sym}", "volume_waived": 0}
     raise BaselineError(f"未在东方财富找到美股代码：{sym}")
 
 
@@ -671,30 +800,61 @@ def _trends2(secid):
 
 def _intraday_compute(secid, sina_code=None, proxy_secid=None):
     if secid.startswith("YAHOO:"):
-        if not proxy_secid:
-            raise BaselineError("该标的无分时数据源")
-        data = _trends2(proxy_secid)
-        live = _sina_gb_price(sina_code)
-        last = data["points"][-1][1] if data["points"] else 0
-        factor = (live / last) if last else 1.0
-        data["points"] = [[t, round(pr * factor, 2)] for t, pr in data["points"]]
-        if data["preClose"]:
-            data["preClose"] = round(data["preClose"] * factor, 2)
-        data["source"] = proxy_secid.split(".", 1)[-1] + "_proxy_rescaled"
-    else:
-        try:
-            data = _trends2(secid)
-            data["source"] = "eastmoney"
-        except Exception:
-            data = None
-        if (not data or not data.get("points")) and sina_code:
-            # 东财分时被拒（OCI 机房间歇性）→ 腾讯分时备用源
+        data = None
+        if proxy_secid:
             try:
-                data = tencent_intraday(sina_code)
+                data = _trends2(proxy_secid)
+                if not data.get("points"):
+                    data = None
+                else:
+                    live = _sina_gb_price(sina_code)
+                    last = data["points"][-1][1]
+                    factor = (live / last) if last else 1.0
+                    data["points"] = [[t, round(pr * factor, 2)]
+                                      for t, pr in data["points"]]
+                    if data["preClose"]:
+                        data["preClose"] = round(data["preClose"] * factor, 2)
+                    data["source"] = proxy_secid.split(".", 1)[-1] + "_proxy_rescaled"
             except Exception:
                 data = None
         if data is None:
-            raise BaselineError("分时数据不可用（东财/腾讯均失败）")
+            # 东财不可达 → 雪球分时（.SOX 原始指数，无需 SMH 代理重标定）
+            xsym = xueqiu_intraday_symbol(secid)
+            if xsym:
+                try:
+                    data = xueqiu_intraday(xsym)
+                except Exception:
+                    data = None
+        if data is None:
+            raise BaselineError("该标的无分时数据源")
+        return data
+    data = None
+    try:
+        data = _trends2(secid)
+        if not data.get("points"):
+            data = None
+        else:
+            data["source"] = "eastmoney"
+    except Exception:
+        data = None
+    if data is None and sina_code:
+        # 东财分时被拒（OCI 机房间歇性）→ 腾讯分时备用源（仅 A股有数据）
+        try:
+            tdata = tencent_intraday(sina_code)
+            if tdata.get("points"):
+                data = tdata
+        except Exception:
+            pass
+    if data is None:
+        # 腾讯无美股分时（返回空 points）→ 雪球分时备用源
+        xsym = xueqiu_intraday_symbol(secid)
+        if xsym:
+            try:
+                data = xueqiu_intraday(xsym)
+            except Exception:
+                data = None
+    if data is None:
+        raise BaselineError("分时数据不可用（东财/腾讯/雪球均失败）")
     return data
 
 
@@ -796,6 +956,20 @@ def stooq_daily(symbol, bars=320):
 
 def _kline_compute(secid, sina_code=None, proxy_secid=None, tencent_symbol=None,
                    xueqiu_symbol=None, stooq_symbol=None, bars=140):
+    # 调用方没传回退代码时按 secid 自动补齐：东财 push2his 被拒（服务器常态）
+    # 时仍能走腾讯/雪球，否则 _live_short_term 这类只传 secid 的调用会拿不到日K。
+    if not tencent_symbol or not xueqiu_symbol:
+        mkt, _, sym = str(secid).partition(".")
+        if not tencent_symbol and sym:
+            if mkt == "1":
+                tencent_symbol = "sh" + sym
+            elif mkt == "0":
+                tencent_symbol = ("bj" if sym.startswith(("8", "4", "9"))
+                                  else "sz") + sym
+            elif mkt == "105":
+                tencent_symbol = "us" + sym + ".OQ"
+        if not xueqiu_symbol:
+            xueqiu_symbol = xueqiu_intraday_symbol(secid)
     if secid.startswith("YAHOO:"):
         kl, source = None, None
         try:

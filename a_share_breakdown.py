@@ -2,8 +2,8 @@
 # A-share breakdown detector for the Muse hook pilot.
 # Pure stdlib. Prints ONE JSON line: {"decision": "silent"|"wake", "reason": str, "payload": {...}}
 # No LLM involved. State lives next to the hook state dir (or --state path for tests).
-import argparse, json, os, re, sys, urllib.request
-from datetime import datetime, time as dtime, timedelta
+import argparse, json, os, re, sys, urllib.parse, urllib.request
+from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 try:
@@ -34,6 +34,78 @@ def fetch(url, headers=None, timeout=10):
     req = urllib.request.Request(url, headers=headers or {})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
+
+
+def _secid_tencent(secid):
+    """A股/指数 secid → 腾讯行情代码（1.600000 → sh600000）。"""
+    m = re.match(r"^([01])\.(\d{6})$", secid or "")
+    if not m:
+        return None
+    mkt, code = m.groups()
+    if mkt == "1":
+        return "sh" + code
+    return ("bj" if code.startswith(("8", "4", "9")) else "sz") + code
+
+
+def _tencent_daily(symbol, bars=320):
+    """腾讯前复权日K（东财 push2his 被拒时的备用源，覆盖 A股/指数/NASDAQ）。
+    列序 [date, open, close, high, low, volume]（与东财字段一致）。"""
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param="
+           + urllib.parse.quote(symbol) + ",day,,," + str(bars) + ",qfq")
+    raw = fetch(url, {"User-Agent": UA}, timeout=10).decode("utf-8", "replace")
+    node = (json.loads(raw).get("data") or {}).get(symbol) or {}
+    day = node.get("day") or node.get("qfqday") or []
+    out = []
+    for row in day:
+        if len(row) < 6:
+            continue
+        try:
+            out.append({"date": row[0], "open": float(row[1]), "close": float(row[2]),
+                        "high": float(row[3]), "low": float(row[4]),
+                        "volume": float(row[5] or 0)})
+        except ValueError:
+            continue
+    out.sort(key=lambda b: b["date"])
+    return out
+
+
+_XQ_OPENER = None
+
+
+def _xueqiu_opener():
+    """雪球 cookie 引导（先访问首页拿 token），进程内复用。"""
+    global _XQ_OPENER
+    if _XQ_OPENER is None:
+        import http.cookiejar as _cj
+        jar = _cj.CookieJar()
+        _XQ_OPENER = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar))
+        _XQ_OPENER.open(urllib.request.Request(
+            "https://xueqiu.com/about", headers={"User-Agent": UA}), timeout=10)
+    return _XQ_OPENER
+
+
+def _xueqiu_daily(symbol, bars=120):
+    """雪球日K（美股个股/指数备用源，含 NYSE/AMEX）：[{date, close, volume}]。
+    列序：timestamp, volume, open, high, low, close, ...（close 在 it[5]）。"""
+    import time as _time
+    url = ("https://stock.xueqiu.com/v5/stock/chart/kline.json?symbol="
+           + urllib.parse.quote(symbol) + "&begin=" + str(int(_time.time() * 1000))
+           + "&period=day&type=before&count=-" + str(bars))
+    raw = _xueqiu_opener().open(urllib.request.Request(
+        url, headers={"User-Agent": UA}), timeout=12).read().decode("utf-8", "replace")
+    items = ((json.loads(raw).get("data") or {}).get("item") or [])
+    bjtz = timezone(timedelta(hours=8))
+    out = []
+    for it in items:
+        try:
+            ts, vol, close = it[0], float(it[1] or 0), float(it[5])
+            out.append({"date": datetime.fromtimestamp(ts / 1000, bjtz).strftime("%Y-%m-%d"),
+                        "close": close, "volume": vol})
+        except (TypeError, ValueError, IndexError):
+            continue
+    out.sort(key=lambda b: b["date"])
+    return out
 
 
 def fetch_sina(stocks):
@@ -115,6 +187,18 @@ def fetch_index_vr(secid, now):
         except Exception:
             import time as _time
             _time.sleep(3)
+    # 东财不可达 → 腾讯日K成交量（同口径：今日量 / 前 5 日均量）
+    tsym = _secid_tencent(secid)
+    if tsym:
+        try:
+            kl = _tencent_daily(tsym, 40)
+            if len(kl) < 6 or kl[-1]["date"] != now.strftime("%Y-%m-%d"):
+                return None
+            vols = [b["volume"] for b in kl]
+            avg = sum(vols[-6:-1]) / 5
+            return vols[-1] / avg if avg > 0 else None
+        except Exception:
+            return None
     return None
 
 
@@ -209,6 +293,23 @@ def fetch_us_klines(secid, end_date, days=60):
         except Exception:
             import time as _time
             _time.sleep(2)
+    # 东财不可达 → 腾讯（仅 NASDAQ 105.*，usXXX.OQ）→ 雪球（含 NYSE/AMEX）
+    mkt, _, sym = secid.partition(".")
+    if mkt == "105":
+        try:
+            out = _tencent_daily("us" + sym + ".OQ", max(120, days + 30))
+            if out:
+                return out
+        except Exception:
+            pass
+    xsym = {"DJIA": ".DJI", "IXIC": ".IXIC", "SPX": ".INX",
+            "INX": ".INX"}.get(sym, sym)
+    try:
+        out = _xueqiu_daily(xsym, max(120, days + 30))
+        if out:
+            return out
+    except Exception:
+        pass
     return []
 
 
@@ -260,6 +361,15 @@ def fetch_daily_klines(secid, now, days=300):
         except Exception:
             import time as _time
             _time.sleep(2)
+    # 东财不可达 → 腾讯前复权日K（A股/指数，同口径 qfq，列序一致）
+    tsym = _secid_tencent(secid)
+    if tsym:
+        try:
+            out = _tencent_daily(tsym, min(320, max(80, int(days * 0.75) + 30)))
+            if out:
+                return out
+        except Exception:
+            pass
     return []
 
 

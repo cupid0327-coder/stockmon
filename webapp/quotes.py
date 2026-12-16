@@ -13,6 +13,7 @@ import json
 import re
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
@@ -61,10 +62,26 @@ def _parse_cn(raw):
         prev = _f(f[2])
         chg = round((price / prev - 1) * 100, 2) if prev else None
         out[m.group(1)] = {"price": price, "day_change_pct": chg,
-                           "time": f[31],
+                           "time": f[31], "date": f[30],
                            "open": _f(f[1]), "prev_close": prev,
                            "high": _f(f[4]), "low": _f(f[5])}
     return out
+
+
+def _us_quote_date(stamp):
+    """新浪美股时间戳 'Dec 15 04:00PM EST' → '2026-12-15'（跨年回退一年）。"""
+    m = re.search(r"([A-Z][a-z]{2})\s+(\d{1,2})", stamp or "")
+    if not m:
+        return None
+    try:
+        md = datetime.strptime(f"{m.group(1)} {m.group(2)}", "%b %d")
+    except ValueError:
+        return None
+    now = datetime.now()
+    cand = md.replace(year=now.year)
+    if cand.date() > (now + timedelta(days=2)).date():
+        cand = md.replace(year=now.year - 1)
+    return cand.strftime("%Y-%m-%d")
 
 
 def _parse_us(raw):
@@ -77,9 +94,10 @@ def _parse_us(raw):
         chg = _f(f[2])
         if price is None or chg is None:
             continue
+        stamp = f[25] if len(f) > 25 else ""
         out[m.group(1).upper()] = {
             "price": price, "day_change_pct": chg,
-            "time": f[25] if len(f) > 25 else "",
+            "time": stamp, "date": _us_quote_date(stamp),
             "open": _f(f[5]), "high": _f(f[6]), "low": _f(f[7]),
             "prev_close": _f(f[26]) if len(f) > 26 else None,
             "wk_high": _f(f[8]), "wk_low": _f(f[9])}
@@ -117,6 +135,85 @@ def _parse_em_fundamentals(raw, secids):
             "total_cap": _f(item.get("f20")),
             "float_cap": _f(item.get("f21")),
             "pb": _f(item.get("f23")),
+        }
+    return out
+
+
+_QT_RE = re.compile(r'v_([a-z]{2}\d{6})="([^"]*)"')
+
+
+def _parse_tencent_qt(raw, codes):
+    """腾讯 qt 批量行情 → 与东财同口径的基本面字段。
+    字段：38 换手率, 39 PE, 44 流通市值(亿), 45 总市值(亿), 46 PB, 49 量比。
+    指数只取量比（其余字段对指数无意义）。"""
+    want = set(codes)
+    out = {}
+    for m in _QT_RE.finditer(raw):
+        key = m.group(1)
+        if key not in want:
+            continue
+        f = m.group(2).split("~")
+        if len(f) < 50:
+            continue
+
+        def num(i):
+            try:
+                return float(f[i])
+            except (ValueError, IndexError):
+                return None
+
+        is_index = key.startswith(("sh000", "sz399", "sh399", "bj899"))
+        d = {"volume_ratio": num(49)}
+        if not is_index:
+            tc, fc = num(45), num(44)
+            d.update({
+                "turnover_rate": num(38),
+                "pe_ttm": num(39),
+                "total_cap": tc * 1e8 if tc is not None else None,
+                "float_cap": fc * 1e8 if fc is not None else None,
+                "pb": num(46),
+            })
+        out[key] = d
+    return out
+
+
+_XQ_INDEX = {"$dji": ".DJI", "$ixic": ".IXIC", "$inx": ".INX", "$sox": ".SOX"}
+
+
+def _xueqiu_symbol(sina_code):
+    s = str(sina_code)
+    if s.startswith("gb_"):
+        t = s[3:]
+        return _XQ_INDEX.get(t.lower(), t.upper())
+    if s[:2] in ("sh", "sz", "bj"):
+        return s[:2].upper() + s[2:]
+    return s.upper()
+
+
+def _xueqiu_fundamentals(sina_codes):
+    """雪球 quote.json 备用基本面（东财 ulist 不可达时，美股/指数）：
+    量比/换手/PE/PB/市值。逐标的请求，仅在兜底路径使用。"""
+    from . import baseline_gen
+    out = {}
+    for code in sina_codes:
+        try:
+            url = ("https://stock.xueqiu.com/v5/stock/quote.json?symbol="
+                   + urllib.parse.quote(_xueqiu_symbol(code)) + "&extend=detail")
+            raw = baseline_gen._xueqiu_opener().open(urllib.request.Request(
+                url, headers={"User-Agent": UA}), timeout=10
+            ).read().decode("utf-8", "replace")
+            q = (json.loads(raw).get("data") or {}).get("quote") or {}
+        except Exception:
+            continue
+        if not q:
+            continue
+        out[code] = {
+            "volume_ratio": _f(q.get("volume_ratio")),
+            "turnover_rate": _f(q.get("turnover_rate")),
+            "pe_ttm": _f(q.get("pe_ttm")),
+            "total_cap": _f(q.get("market_capital")),
+            "float_cap": _f(q.get("float_market_capital")),
+            "pb": _f(q.get("pb")),
         }
     return out
 
@@ -183,23 +280,48 @@ def fetch_quotes(instruments):
 
     # EastMoney ulist fundamentals (量比/换手/市盈/市净/市值), one call per
     # market group; merged into the same quote dicts. 量比 f10 与检测器
-    # 破位判定同源同口径。
-    for rows in (cn, us):
+    # 破位判定同源同口径。东财不可达/漏标的时回退腾讯 qt（A股）与雪球
+    # quote（美股），保证量比仍可用。
+    for rows, kind in ((cn, "cn"), (us, "us")):
         if not rows:
             continue
         secids = {str(r["secid"]): str(r["sina_code"]) for r in rows
                   if r["secid"] and not str(r["secid"]).startswith("YAHOO:")}
-        if not secids:
-            continue
-        try:
-            raw = _fetch(
-                "https://push2delay.eastmoney.com/api/qt/ulist.np/get"
-                "?fltt=2&invt=2&fields=" + _EM_FUND_FIELDS +
-                "&secids=" + urllib.parse.quote(",".join(secids)))
-            for key, fund in _parse_em_fundamentals(raw, secids).items():
-                quotes.setdefault(key, {}).update(fund)
-        except Exception:
-            partial = True
+        em_failed = False
+        if secids:
+            try:
+                raw = _fetch(
+                    "https://push2delay.eastmoney.com/api/qt/ulist.np/get"
+                    "?fltt=2&invt=2&fields=" + _EM_FUND_FIELDS +
+                    "&secids=" + urllib.parse.quote(",".join(secids)))
+                for key, fund in _parse_em_fundamentals(raw, secids).items():
+                    quotes.setdefault(key, {}).update(fund)
+            except Exception:
+                em_failed = True
+        missing = [str(r["sina_code"]) for r in rows
+                   if str(r["sina_code"]) in quotes
+                   and quotes[str(r["sina_code"])].get("volume_ratio") is None]
+        if missing:
+            try:
+                if kind == "cn":
+                    raw = _fetch("https://qt.gtimg.cn/q=" + ",".join(missing))
+                    fund = _parse_tencent_qt(raw, missing)
+                else:
+                    fund = _xueqiu_fundamentals(missing)
+                for key, f in fund.items():
+                    qd = quotes.setdefault(key, {})
+                    for fk, fv in f.items():
+                        if fv is not None and qd.get(fk) is None:
+                            qd[fk] = fv
+            except Exception:
+                pass
+        if em_failed:
+            # 兜底后仍缺量比（SOX 等无量指数豁免）才算部分失败
+            still = [k for k in missing
+                     if quotes.get(k, {}).get("volume_ratio") is None
+                     and not str(k).startswith("gb_$")]
+            if still:
+                partial = True
 
     # 快照落库（含基本面），闭市时 /api/quotes 直接回放
     _snap_save("cn", {k: quotes[k] for k in cn_keys if k in quotes})

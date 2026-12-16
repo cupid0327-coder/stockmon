@@ -8,3 +8,6 @@ __pycache__/
 
 # 工具目录
 .zcode/
+
+# 工作区本地记忆/缓存
+.workbuddy-ai/

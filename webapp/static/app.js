@@ -371,7 +371,7 @@ const MARKETS = {
 const STATUS = {
   above:     { label: "年线上方", cls: "badge-above",
                tip: "收盘价 ≥ 年线 MA250（250 个交易日收盘均价，前复权口径）" },
-  pending:   { label: "年线下方 · 待确认", cls: "badge-pending",
+  pending:   { label: "年线下方 · 待确认", cls: "badge-muted",
                tip: "收盘价跌破年线，但跌破当日未同时满足「量比>1.5 且 周线MACD死叉」，不计入破位天数" },
   day1:      { label: "破位第 1 天", cls: "badge-day" },
   day2:      { label: "破位第 2 天", cls: "badge-day" },
@@ -386,21 +386,33 @@ function statusMeta(status) {
     tip: `收盘跌破年线且当日量比>1.5、周线MACD死叉——连续第 ${m[1]} 个收盘日破位；满 3 天判定为有效破位` };
   return STATUS[status] || null;
 }
-function statusBadge(status, enabled, extraCls) {
+/* 待确认缺哪一项确认条件：量比>1.5 / 周线MACD死叉（仅用于 pending 徽章释义） */
+function pendingGap(item) {
+  if (!item) return "";
+  const parts = [];
+  if (item.weekly_macd && item.weekly_macd !== "dead_cross") parts.push("周线MACD未死叉");
+  const vr = item.volume_ratio;
+  if (vr == null) parts.push("当日量比不足 1.5");
+  else if (Number(vr) <= 1.5) parts.push(`量比 ${Number(vr).toFixed(2)} < 1.5`);
+  return parts.length ? "缺：" + parts.join("、") : "";
+}
+function statusBadge(status, enabled, extraCls, item) {
   if (!enabled) return `<span class="badge badge-above${extraCls ? " " + extraCls : ""}" data-tip="已停用：不参与监控与收盘确认"><span class="dot"></span>已停用</span>`;
   const s = statusMeta(status) || { label: "等待收盘", cls: "badge-above",
     tip: "尚无收盘轮数据，等待第一次收盘确认" };
-  return `<span class="badge ${s.cls}${extraCls ? " " + extraCls : ""}"${s.tip ? ` data-tip="${s.tip}"` : ""}><span class="dot"></span>${s.label}</span>`;
+  const tip = status === "pending" && item
+    ? [s.tip, pendingGap(item)].filter(Boolean).join("；") : s.tip;
+  return `<span class="badge ${s.cls}${extraCls ? " " + extraCls : ""}"${tip ? ` data-tip="${tip}"` : ""}><span class="dot"></span>${s.label}</span>`;
 }
 /* 收盘轮尚未覆盖时，用现价 vs MA250 给出临时徽章（明确标注待确认）；
    检测器收盘确认后自动切换为正式状态徽章 */
-function statusOrProvisional(status, enabled, price, ma250, extraCls) {
+function statusOrProvisional(status, enabled, price, ma250, extraCls, item) {
   if (!enabled) return statusBadge(status, false, extraCls);
-  if (status) return statusBadge(status, true, extraCls);
+  if (status) return statusBadge(status, true, extraCls, item);
   if (price != null && ma250) {
     return price >= ma250
       ? `<span class="badge badge-above${extraCls ? " " + extraCls : ""}" data-tip="收盘轮尚未覆盖：按现价与年线的即时对比显示，以每日收盘确认为准"><span class="dot"></span>年线上方 · 待收盘确认</span>`
-      : `<span class="badge badge-pending${extraCls ? " " + extraCls : ""}" data-tip="现价在年线下方；是否计入破位天数以收盘确认为准"><span class="dot"></span>年线下方 · 待确认</span>`;
+      : `<span class="badge badge-muted${extraCls ? " " + extraCls : ""}" data-tip="现价在年线下方；是否计入破位天数以收盘确认为准"><span class="dot"></span>年线下方 · 待确认</span>`;
   }
   return statusBadge(null, true, extraCls);
 }
@@ -539,7 +551,7 @@ function renderDashboard(data) {
     ? `添加自选<br><span class="t-outline">开始监控</span>`
     : eff ? `<span class="hl-up">${eff}</span> 项<span class="t-outline">有效破位</span>`
     : day ? `<span class="hl-warn">${day}</span> 项<span class="t-outline">破位确认中</span>`
-    : pend ? `<span class="hl-warn">${pend}</span> 项<span class="t-outline">待确认</span>`
+    : pend ? `<span class="hl-mut">${pend}</span> 项<span class="t-outline">待确认</span>`
     : `${enabled.length} 项<span class="t-outline">监控中</span>`;
   if (hero._html !== heroHTML) { hero.innerHTML = heroHTML; hero._html = heroHTML; }
 
@@ -635,7 +647,9 @@ function itemHTML(i, isNew) {
       <span class="gauge"><i style="left:${Math.max(3, Math.min(97, 50 + (distOf(i) || 0) / 30 * 50)).toFixed(1)}%"></i></span>
     </div>
     <div class="item-status">
-      ${statusOrProvisional(i.status, i.enabled, i.price, i.ma250)}
+      ${statusOrProvisional(i.status, i.enabled, i.price, i.ma250, "", i)}
+      ${i.enabled && i.status === "pending" && pendingGap(i)
+        ? `<span class="item-gap">${esc(pendingGap(i))}</span>` : ""}
     </div>
     ${sell}
   </article>`;
@@ -793,7 +807,7 @@ async function loadWatchlist() {
         <span class="item-code">${esc(i.code)} · ${m.title}${i.weekly_macd === "dead_cross" ? " · 周线死叉" : ""}</span>
       </div>
       <div class="wl-ma"><small>MA250</small>${fmtPrice(i.ma250)} <span class="${dist != null && dist < 0 ? "up" : ""}">${fmtSigned(dist)}</span></div>
-      ${statusOrProvisional(i.status, i.enabled, i.last_price, i.ma250, "wl-status")}
+      ${statusOrProvisional(i.status, i.enabled, i.last_price, i.ma250, "wl-status", i)}
       <button class="switch${i.enabled ? " on" : ""}" title="${i.enabled ? "停用" : "启用"}" aria-label="启停"><i></i></button>
       <button class="del-btn" title="删除"><span class="ic">${iconSvg("trash-2")}</span></button>
     </div>`;
@@ -1139,14 +1153,20 @@ async function loadDetail(id) {
     dd.className = "hero-title d-dist num" + (dist != null && dist < 0 ? " up" : "");
     /* 长线合并徽章：与短线风格一致（单徽章 + 状态色点），
        止赢/加仓/量比作为信号类徽章仍独立展示 */
-    const sMeta = !data.item.enabled
+    const pendGap = st.status === "pending" && data.item.enabled
+      ? pendingGap({ weekly_macd: data.item.weekly_macd, volume_ratio: st.volume_ratio })
+      : "";
+    const sBase = !data.item.enabled
       ? { label: "已停用", cls: "badge-above" }
       : (statusMeta(st.status) ||
          (price != null && data.item.ma250
            ? (price >= data.item.ma250
                ? { label: "年线上方 · 待收盘确认", cls: "badge-above" }
-               : { label: "年线下方 · 待确认", cls: "badge-pending" })
+               : { label: "年线下方 · 待确认", cls: "badge-muted" })
            : { label: "待收盘", cls: "badge-above" }));
+    const sMeta = pendGap
+      ? { ...sBase, tip: [sBase.tip, pendGap].filter(Boolean).join("；") }
+      : sBase;
     const longParts = [sMeta.label,
       data.item.weekly_macd === "dead_cross" ? "周线死叉" : "周线未死叉"];
     const longTip = [sMeta.tip,

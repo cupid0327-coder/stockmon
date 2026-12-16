@@ -188,9 +188,10 @@ def test_closed_market_replays_snapshot_without_fetch(client, monkeypatch):
     _add_000001_pair(uid)
     monkeypatch.setattr(baseline_gen, "cn_market_open", lambda: False)
     monkeypatch.setattr(baseline_gen, "us_market_open", lambda: False)
+    today = baseline_gen._session_date_for("1.000001")
     monkeypatch.setattr(quotes, "market_snapshot", lambda mkt: {
-        "sh000001": {"price": 3200.0, "day_change_pct": 0.1},
-        "sz000001": {"price": 11.0, "day_change_pct": -0.5}})
+        "sh000001": {"price": 3200.0, "day_change_pct": 0.1, "date": today},
+        "sz000001": {"price": 11.0, "day_change_pct": -0.5, "date": today}})
     calls = []
     monkeypatch.setattr(quotes, "fetch_quotes",
                         lambda rows: calls.append(rows) or ({}, False))
@@ -211,7 +212,8 @@ def test_closed_market_fetches_only_missing_keys(client, monkeypatch):
     monkeypatch.setattr(baseline_gen, "cn_market_open", lambda: False)
     monkeypatch.setattr(baseline_gen, "us_market_open", lambda: False)
     monkeypatch.setattr(quotes, "market_snapshot", lambda mkt: {
-        "sh000001": {"price": 3200.0, "day_change_pct": 0.1}})
+        "sh000001": {"price": 3200.0, "day_change_pct": 0.1,
+                     "date": baseline_gen._session_date_for("1.000001")}})
     calls = []
 
     def fake_fetch(rows):

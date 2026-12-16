@@ -367,7 +367,7 @@ def list_instruments(user=Depends(current_user), conn=Depends(get_conn)):
         "SELECT i.id, i.market, i.code, i.name, i.ma250, i.ma250_asof, "
         "i.last_price, i.weekly_macd, i.volume_waived, i.enabled, i.created_at, "
         "s.status, s.side, s.below_days, s.price AS status_price, "
-        "s.day_change_pct, s.sell_signal, s.sell_note, "
+        "s.day_change_pct, s.volume_ratio, s.sell_signal, s.sell_note, "
         "s.buy_signal, s.buy_note, s.st_macd, s.st_rsi, s.st_note, s.updated_at "
         "FROM instruments i "
         "LEFT JOIN instrument_status s ON s.instrument_id = i.id "
@@ -511,7 +511,7 @@ def backdrop(user=Depends(current_user), conn=Depends(get_conn)):
 def dashboard(fast: int = 0, user=Depends(current_user), conn=Depends(get_conn)):
     rows = conn.execute(
         "SELECT i.id, i.market, i.code, i.name, i.ma250, i.enabled, "
-        "i.secid, i.sina_code, "
+        "i.secid, i.sina_code, i.weekly_macd, i.volume_waived, "
         "s.side, s.status, s.below_days, "
         "COALESCE(s.price, i.last_price) AS price, s.day_change_pct, "
         "s.volume_ratio, s.sell_signal, s.sell_note, "
@@ -654,15 +654,22 @@ def _cached_quotes(rows, mkt, open_):
     cache = _QUOTES_MEM.setdefault(mkt, {}) if open_ else None
     snap = None if open_ else quotes_mod.market_snapshot(mkt)
 
-    def have(key):
+    def have(r):
+        key = str(r["sina_code"])
         if open_:
             hit = cache.get(key)
             return (hit[1] if hit
                     and time.monotonic() - hit[0] < _QUOTES_MEM_TTL else None)
-        return snap.get(key)
+        v = snap.get(key)
+        # 快照必须属于最近一个交易日：旧快照（例如上周/上月）整体过期，
+        # 闭市回放会把价格/涨跌/量比全部显示成旧值，必须重新拉取。
+        if v is not None and v.get("date") == baseline_gen._session_date_for(
+                str(r["secid"])):
+            return v
+        return None
 
     for r in rows:
-        v = have(str(r["sina_code"]))
+        v = have(r)
         if v is not None:
             out[str(r["sina_code"])] = v
 
@@ -673,7 +680,7 @@ def _cached_quotes(rows, mkt, open_):
             if not open_:
                 snap = quotes_mod.market_snapshot(mkt)   # 等锁期间可能已落库
             for r in missing:
-                v = have(str(r["sina_code"]))
+                v = have(r)
                 if v is not None:
                     out[str(r["sina_code"])] = v
             missing = [r for r in missing if str(r["sina_code"]) not in out]
