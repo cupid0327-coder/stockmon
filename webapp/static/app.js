@@ -2098,6 +2098,77 @@ function rvSuggestHTML(list) {
     <ul class="rv-suggest-list">${list.map(s => `<li>${esc(s)}</li>`).join("")}</ul>`;
 }
 
+function rvMlHistHTML(d) {
+  const items = d.items || [];
+  if (!d.snapshot_days) {
+    return `<div class="rv-empty">所选区间（${esc(d.start)} ~ ${esc(d.end)}）暂无复盘快照 —— 系统在每个交易日收盘后自动留档，也可每日打开复盘页生成</div>`;
+  }
+  if (!items.length) {
+    return `<div class="rv-empty">区间内 ${d.snapshot_days} 个交易日快照均无主线候选上榜</div>`;
+  }
+  return items.map(it => {
+    const kindCls = it.kind === "概念" ? "concept" : "industry";
+    const dates = (it.dates || []).map(x => `<span class="rv-ml-date num">${esc(String(x).slice(5))}</span>`).join("");
+    const tags = (it.top_tags || []).map(t => `<span class="rv-tag">${esc(t)}</span>`).join("");
+    const chgCls = it.avg_chg == null ? "flat" : it.avg_chg > 0 ? "up" : it.avg_chg < 0 ? "down" : "flat";
+    const fundCls = it.total_fund == null ? "flat" : it.total_fund > 0 ? "up" : it.total_fund < 0 ? "down" : "flat";
+    return `<div class="rv-ml-item">
+      <div class="rv-ml-top">
+        <span class="rv-ml-kind rv-ml-${kindCls}">${esc(it.kind || "板块")}</span>
+        <b class="rv-ml-name">${esc(it.name)}</b>
+        <span class="rv-ml-days"><b class="num">${it.days}</b> 天上榜</span>
+        ${it.cur_streak >= 2 ? `<span class="rv-ml-streak is-cur">当前连续 ${it.cur_streak} 天</span>` : ""}
+        ${it.max_streak >= 2 && it.max_streak !== it.cur_streak ? `<span class="rv-ml-streak">最长连续 ${it.max_streak} 天</span>` : ""}
+        <span class="rv-ml-stats">
+          <span>均涨 <b class="num ${chgCls}">${it.avg_chg == null ? "--" : fmtSigned(it.avg_chg)}</b></span>
+          <span>累计主力 <b class="num ${fundCls}">${it.total_fund == null ? "--" : fmtFund(it.total_fund)}</b></span>
+        </span>
+      </div>
+      <div class="rv-ml-dates">${dates}</div>
+      ${tags ? `<div class="rv-tags">${tags}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+function rvMlByDateHTML(d) {
+  const rows = d.by_date || [];
+  if (!rows.length) return `<div class="rv-empty">区间内暂无快照</div>`;
+  return rows.map(r => {
+    const cs = r.candidates || [];
+    return `<div class="rv-ml-day">
+      <b class="num">${esc(r.date)}</b>
+      <div class="rv-ml-day-cands">${cs.length
+        ? cs.map(c => `<span class="rv-chip"><b>${esc(c.name)}</b>${c.chg == null ? "" : `<i class="num ${chgClass(c.chg)}">${fmtSigned(c.chg)}</i>`}</span>`).join("")
+        : `<span class="rv-sub-note">无候选</span>`}</div>
+    </div>`;
+  }).join("");
+}
+
+let mlHistDays = 30;
+let mlHistSeq = 0;
+
+async function loadMainlineHistory(days) {
+  if (days) mlHistDays = days;
+  const box = $("#rv-ml-list");
+  if (!box) return;
+  const seq = ++mlHistSeq;
+  box.innerHTML = `<div class="rv-sub-note">加载中…</div>`;
+  try {
+    const q = new URLSearchParams({ days: String(mlHistDays) });
+    if (reviewDate) q.set("end", reviewDate);
+    const d = await api("/api/review/mainlines?" + q.toString());
+    if (seq !== mlHistSeq) return;                 // 快速切区间时丢弃过期响应
+    const items = d.items || [];
+    $("#rv-ml-meta").textContent = `${d.start} ~ ${d.end} · 有效快照 ${d.snapshot_days} 个交易日 · ${items.length} 个题材上榜`;
+    box.innerHTML = rvMlHistHTML(d);
+    $("#rv-ml-bydate").innerHTML = rvMlByDateHTML(d);
+  } catch (e) {
+    if (seq !== mlHistSeq) return;
+    $("#rv-ml-meta").textContent = "";
+    box.innerHTML = `<div class="rv-empty">${esc(e.message || "历史主线统计加载失败")}</div>`;
+  }
+}
+
 function rvHistoryHTML(items, cur) {
   if (!items || !items.length) return `<div class="rv-empty">暂无历史复盘快照 —— 每个交易日首次打开复盘会自动留档</div>`;
   return items.map(it => `<button type="button" class="rv-hist-item${it.date === cur ? " is-active" : ""}" data-rv-date="${esc(it.date)}">
@@ -2172,6 +2243,7 @@ async function loadReview(refresh = false) {
   reviewDate = data.date;
   renderReview(data);
   loadReviewHistory();
+  loadMainlineHistory();
 }
 
 async function loadReviewHistory() {
@@ -2228,6 +2300,10 @@ function initReview() {
     });
   });
   $("#rv-plan-save").addEventListener("click", saveReviewPlan);
+  $$("#rv-ml-range [data-days]").forEach(btn => btn.addEventListener("click", () => {
+    $$("#rv-ml-range [data-days]").forEach(b => b.classList.toggle("is-active", b === btn));
+    loadMainlineHistory(Number(btn.dataset.days));
+  }));
   $("#rv-hold-form").addEventListener("submit", async e => {
     e.preventDefault();
     const msg = $("#rv-hold-msg");

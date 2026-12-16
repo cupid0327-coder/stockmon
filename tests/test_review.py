@@ -1,4 +1,5 @@
 """每日复盘五步法：规则引擎、快照缓存、持仓/计划接口契约。"""
+import json
 from datetime import date, datetime
 
 import pytest
@@ -423,3 +424,117 @@ def test_collect_auto_degrades_when_eastmoney_unavailable(conn, monkeypatch):
     assert auto["step3"]["zt"] == 45 and auto["step3"]["zb_rate"] is None
     assert auto["step2"]["candidates"][0]["name"] == "半导体"
     assert auto["step3"]["temperature"]["score"] is not None
+
+
+# ---------------------------------------------------------------- mainline history
+
+def _cand(code, name, kind="行业", chg=3.0, fund=1e9, tags=None):
+    return {"code": code, "name": name, "kind": kind, "chg": chg,
+            "fund": fund, "tags": tags or []}
+
+
+def _snap(cands, boards=True):
+    return {"step2": {
+        "candidates": cands,
+        "industries": [{"code": "x", "name": "x", "chg": 1.0}] if boards else [],
+        "concepts": []}}
+
+
+def _put_snapshot(conn, d, payload):
+    conn.execute("INSERT INTO review_snapshots (date, payload_json, created_at) "
+                 "VALUES (?,?,?)",
+                 (d, json.dumps(payload, ensure_ascii=False), d + "T16:00:00"))
+    conn.commit()
+
+
+def test_mainline_history_days_streaks_and_range(conn):
+    rows = [
+        ("2026-12-01", _snap([
+            _cand("bk1", "半导体", chg=3.2, fund=1e9, tags=["主力净流入", "连续 2 日"]),
+            _cand("gn1", "算力", kind="概念", chg=2.5, fund=5e8, tags=["主力净流入"])])),
+        ("2026-12-02", _snap([_cand("bk1", "半导体", chg=2.8, fund=2e9, tags=["连续 3 日"])])),
+        ("2026-12-03", _snap([_cand("bk1", "半导体", chg=2.1, fund=1e9, tags=["连续 4 日"])])),
+        ("2026-12-04", _snap([
+            _cand("gn1", "算力", kind="概念", chg=3.0, fund=1e9, tags=["主力净流入", "连续 2 日"])])),
+        ("2026-12-07", _snap([_cand("bk1", "半导体", chg=2.5, fund=1.5e9, tags=["连续 2 日"])])),
+        ("2026-12-08", _snap([_cand("bk1", "半导体", chg=3.5, fund=3e9, tags=["连续 3 日"])])),
+        ("2026-12-09", _snap([], boards=False)),   # 全空降级快照：不参与统计
+        ("2026-12-10", _snap([_cand("bk1", "半导体", chg=2.6, fund=1e9)])),
+    ]
+    for d, p in rows:
+        _put_snapshot(conn, d, p)
+
+    out = review.mainline_history(conn, days=30, end=date(2026, 12, 10))
+    assert out["start"] == "2026-11-11" and out["end"] == "2026-12-10"
+    assert out["snapshot_days"] == 7
+    assert out["dates"] == ["2026-12-10", "2026-12-08", "2026-12-07",
+                            "2026-12-04", "2026-12-03", "2026-12-02", "2026-12-01"]
+    assert [it["name"] for it in out["items"]] == ["半导体", "算力"]
+
+    semi = out["items"][0]
+    assert semi["days"] == 6 and semi["max_streak"] == 3 and semi["cur_streak"] == 3
+    assert semi["dates"] == ["2026-12-10", "2026-12-08", "2026-12-07",
+                             "2026-12-03", "2026-12-02", "2026-12-01"]
+    assert semi["last_date"] == "2026-12-10" and semi["first_date"] == "2026-12-01"
+    assert semi["avg_chg"] == 2.78 and semi["max_chg"] == 3.5
+    assert semi["total_fund"] == 9.5e9 and semi["has_fund"] is True
+    assert semi["top_tags"] == ["主力净流入"]      # "连续 N 日" 标签不计入
+
+    algo = out["items"][1]
+    assert algo["days"] == 2 and algo["max_streak"] == 1 and algo["cur_streak"] == 0
+    assert algo["kind"] == "概念" and algo["avg_chg"] == 2.75
+    assert algo["total_fund"] == 1.5e9
+
+    # by_date 倒序、跳过全空降级快照
+    assert [r["date"] for r in out["by_date"]][:2] == ["2026-12-10", "2026-12-08"]
+    assert "2026-12-09" not in [r["date"] for r in out["by_date"]]
+    assert out["by_date"][0]["candidates"][0]["name"] == "半导体"
+    assert out["by_date"][0]["candidates"][0]["chg"] == 2.6
+
+    # 区间过滤：近 5 天 = 12-06 ~ 12-10，只剩 12-07/12-08/12-10
+    out5 = review.mainline_history(conn, days=5, end=date(2026, 12, 10))
+    assert out5["start"] == "2026-12-06" and out5["snapshot_days"] == 3
+    assert [it["name"] for it in out5["items"]] == ["半导体"]
+    assert out5["items"][0]["days"] == 3 and out5["items"][0]["max_streak"] == 3
+    assert out5["items"][0]["cur_streak"] == 3
+
+    # 区间内无快照：空结果而非报错
+    empty = review.mainline_history(conn, days=7, end=date(2026, 11, 1))
+    assert empty["snapshot_days"] == 0 and empty["items"] == [] and empty["by_date"] == []
+
+
+def test_mainline_history_counts_quiet_days_without_items(conn):
+    """有板块数据但当日无主线候选：算有效快照日，但不出现在题材列表里。"""
+    _put_snapshot(conn, "2026-12-10", _snap([]))
+    out = review.mainline_history(conn, days=7, end=date(2026, 12, 10))
+    assert out["snapshot_days"] == 1 and out["items"] == []
+    assert out["by_date"] == [{"date": "2026-12-10", "candidates": []}]
+
+
+def test_mainline_history_long_holiday_gap_breaks_streak(conn):
+    """相邻快照但自然日间隔 > 4 天（长假）：不算连续上榜。"""
+    c = [_cand("bk1", "半导体", chg=3.0)]
+    _put_snapshot(conn, "2026-11-27", _snap(c))
+    _put_snapshot(conn, "2026-12-07", _snap(c))
+    out = review.mainline_history(conn, days=30, end=date(2026, 12, 10))
+    it = out["items"][0]
+    assert it["days"] == 2 and it["max_streak"] == 1 and it["cur_streak"] == 1
+
+
+def test_mainline_history_requires_login_and_contract(client, conn):
+    from webapp.app import app
+    assert TestClient(app).get("/api/review/mainlines").status_code == 401
+    _make_user()
+    _login(client)
+    _put_snapshot(conn, "2026-12-10", _snap([
+        _cand("bk1", "半导体", chg=3.1, fund=1e9, tags=["主力净流入"])]))
+    r = client.get("/api/review/mainlines?days=7&end=2026-12-10")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["end"] == "2026-12-10" and body["days"] == 7
+    assert body["items"][0]["name"] == "半导体" and body["items"][0]["days"] == 1
+    assert body["by_date"][0]["date"] == "2026-12-10"
+    # days 钳制到 1..365，非法 end → 400
+    assert client.get("/api/review/mainlines?days=999").json()["days"] == 365
+    assert client.get("/api/review/mainlines?days=0").json()["days"] == 1
+    assert client.get("/api/review/mainlines?end=bad-date").status_code == 400

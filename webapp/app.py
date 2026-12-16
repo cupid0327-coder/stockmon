@@ -846,6 +846,15 @@ def review_history(limit: int = 30, user=Depends(current_user),
     return {"items": review_mod.list_history(conn, user["id"], limit)}
 
 
+@app.get("/api/review/mainlines")
+def review_mainlines(days: int = 30, end: str = "",
+                     user=Depends(current_user), conn=Depends(get_conn)):
+    """历史主线统计：近 days 天内各题材作为主线候选上榜的日期与连续天数。"""
+    days = max(1, min(365, days))
+    d = _parse_review_date(end)
+    return review_mod.mainline_history(conn, days, d)
+
+
 @app.post("/api/review/holdings")
 def review_holding_add(body: ReviewHoldingBody, user=Depends(current_user),
                        conn=Depends(get_conn)):

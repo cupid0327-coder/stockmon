@@ -49,6 +49,7 @@ class Scheduler:
         self._run_lock = threading.Lock()
         self._thread = None
         self._last_weekly = None  # date str of last Saturday baseline refresh
+        self._last_review_archive = None  # date str of last full review snapshot
 
     # ---- baseline refresh (Saturday morning, Beijing) ----
     def _weekly_refresh_due(self, now):
@@ -184,7 +185,33 @@ class Scheduler:
                     "reason": data.get("reason"), "window": win,
                     "counts": counts, **ingested}
         finally:
+            # A 股收盘窗口自动留档当日复盘快照（历史主线统计的数据来源）；
+            # 失败不能影响检测结果，故吞掉异常只记日志
+            if win == "close":
+                try:
+                    self._archive_review(conn, now)
+                except Exception as e:
+                    log.warning("review archive failed: %s", e)
             conn.close()
+
+    def _archive_review(self, conn, now):
+        """在 A 股收盘窗口留档当日复盘快照（review_snapshots）。
+
+        15:05 之前 review_date(now) 还指向上一交易日，此时不写；无降级提示
+        的快照当日只采一次，有降级（notes 非空）则留给下一轮窗口重试。
+        """
+        from . import review as review_mod
+        d = now.date()
+        if d > review_mod.review_date(now):
+            return
+        key = d.isoformat()
+        if self._last_review_archive == key:
+            return
+        auto, cached = review_mod.get_auto(conn, d)
+        if not (auto.get("notes") or []):
+            self._last_review_archive = key
+        if not cached:
+            log.info("review snapshot archived for %s", key)
 
     @staticmethod
     def _parse_stdout(stdout):

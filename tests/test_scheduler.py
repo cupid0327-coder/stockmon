@@ -1,6 +1,6 @@
 """调度器：状态同步不被抹、周六基线重算可达、邮件摘要在锁外发送。"""
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 from webapp import scheduler
 from webapp.scheduler import Scheduler, status_label
@@ -149,3 +149,57 @@ def test_tick_pops_emitted_from_result(conn, monkeypatch):
     assert "emitted" not in out
     assert out["status"] == "ok"
     assert len(mails) == 1   # 摘要在锁外发出
+
+
+def test_archive_review_writes_once_after_close(conn, monkeypatch):
+    """A 股收盘窗口自动留档当日复盘快照：15:05 前不写，写成功后当日只做一次。"""
+    from webapp import review
+    s = Scheduler()
+    calls = []
+
+    def fake_get_auto(c, d, force=False):
+        calls.append(d)
+        return {"notes": []}, False
+
+    monkeypatch.setattr(review, "get_auto", fake_get_auto)
+    tz = scheduler.TZ
+    # 15:02：review_date 仍指向上一交易日 → 不写
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 2, tzinfo=tz))
+    assert calls == []
+    # 15:06：写当日
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 6, tzinfo=tz))
+    assert calls == [date(2026, 12, 16)]
+    # 同一窗口内后续轮次不再重复采集
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 11, tzinfo=tz))
+    assert calls == [date(2026, 12, 16)]
+
+
+def test_archive_review_retries_when_degraded(conn, monkeypatch):
+    """有降级提示的快照不算完成：下一轮窗口继续重试。"""
+    from webapp import review
+    s = Scheduler()
+    calls = []
+    monkeypatch.setattr(review, "get_auto",
+                        lambda c, d, force=False: (calls.append(d) or {"notes": ["降级"]}, False))
+    tz = scheduler.TZ
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 6, tzinfo=tz))
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 11, tzinfo=tz))
+    assert len(calls) == 2
+
+
+def test_tick_locked_archives_review_only_on_close(monkeypatch):
+    """只有 A 股 close 窗口才触发复盘留档，盘中不触发。"""
+    s = Scheduler()
+    archived = []
+    monkeypatch.setattr(s, "_archive_review", lambda conn, now: archived.append(now))
+    monkeypatch.setattr(scheduler.baseline_gen, "generate_baseline_files",
+                        lambda conn, asof=None: {})
+    proc = type("P", (), {"stdout": '{"decision": "silent", "reason": "r"}',
+                          "stderr": "", "returncode": 0})
+    monkeypatch.setattr(scheduler.subprocess, "run", lambda *a, **k: proc)
+    tz = scheduler.TZ
+    s._tick_locked(datetime(2026, 12, 16, 10, 0, tzinfo=tz), "intraday", False)
+    assert archived == []
+    now = datetime(2026, 12, 16, 15, 6, tzinfo=tz)
+    s._tick_locked(now, "close", False)
+    assert archived == [now]

@@ -1320,3 +1320,103 @@ def list_history(conn, user_id, limit=30):
             "has_plan": bool(r["plan_updated"]),
         })
     return out
+
+
+# ---------------------------------------------------------------- mainline history
+
+def mainline_history(conn, days=30, end=None):
+    """历史主线统计：统计近 days 天内每个题材（板块）作为主线候选上榜的日期。
+
+    上榜 = 当日复盘快照 step2.candidates 命中（涨幅/资金/广度三条件，或新浪兜底涨幅口径）。
+    连续天数按「相邻快照交易日 + 自然日间隔 ≤4 天」计算，避免漏档日期被误算成连续。
+    """
+    end = end or review_date()
+    days = max(1, min(365, int(days or 30)))
+    start = end - timedelta(days=days - 1)
+    rows = conn.execute(
+        "SELECT date, payload_json FROM review_snapshots "
+        "WHERE date BETWEEN ? AND ? ORDER BY date DESC",
+        (_iso(start), _iso(end))).fetchall()
+    parsed = []
+    for r in rows:
+        try:
+            p = json.loads(r["payload_json"])
+        except Exception:
+            continue
+        s2 = p.get("step2") or {}
+        cands = s2.get("candidates") or []
+        # 有效快照日：有候选，或有板块数据（当日无主线）；全空视为降级快照不参与统计
+        if cands or s2.get("industries") or s2.get("concepts"):
+            parsed.append((r["date"], cands))
+    all_dates = sorted(d for d, _ in parsed)          # 升序
+    idx = {d: i for i, d in enumerate(all_dates)}
+    by_code = {}
+    by_date = []
+    for d, cands in parsed:
+        by_date.append({
+            "date": d,
+            "candidates": [{"code": c.get("code"), "name": c.get("name"),
+                            "kind": c.get("kind"), "chg": _f(c.get("chg"))}
+                           for c in cands],
+        })
+    for d, cands in parsed:
+        for c in cands:
+            code = str(c.get("code") or "").strip()
+            if not code:
+                continue
+            e = by_code.setdefault(code, {
+                "code": code, "name": c.get("name") or code,
+                "kind": c.get("kind") or "", "dates": [], "chgs": [],
+                "funds": [], "tags": {}})
+            e["name"] = c.get("name") or e["name"]
+            e["kind"] = c.get("kind") or e["kind"]
+            e["dates"].append(d)
+            chg = _f(c.get("chg"))
+            if chg is not None:
+                e["chgs"].append(chg)
+            fund = _f(c.get("fund"))
+            if fund is not None:
+                e["funds"].append(fund)
+            for t in c.get("tags") or []:
+                if str(t).startswith("连续"):
+                    continue
+                e["tags"][t] = e["tags"].get(t, 0) + 1
+    items = []
+    for e in by_code.values():
+        ds = sorted(set(e["dates"]))                 # 升序
+        # 最长连续 & 当前连续（按快照序列相邻 + 间隔 ≤4 天）
+        max_streak = cur = 1
+        prev = ds[0]
+        for d in ds[1:]:
+            i_prev, i_cur = idx.get(prev), idx.get(d)
+            gap = (date_cls.fromisoformat(d) - date_cls.fromisoformat(prev)).days
+            if i_prev is not None and i_cur == i_prev + 1 and gap <= 4:
+                cur += 1
+            else:
+                cur = 1
+            max_streak = max(max_streak, cur)
+            prev = d
+        cur_streak = cur if ds and ds[-1] == all_dates[-1] else 0
+        chgs = e["chgs"]
+        top_tags = sorted(e["tags"].items(), key=lambda kv: (-kv[1], kv[0]))[:2]
+        items.append({
+            "code": e["code"], "name": e["name"], "kind": e["kind"],
+            "days": len(ds), "dates": list(reversed(ds)),
+            "last_date": ds[-1], "first_date": ds[0],
+            "max_streak": max_streak, "cur_streak": cur_streak,
+            "avg_chg": round(sum(chgs) / len(chgs), 2) if chgs else None,
+            "max_chg": round(max(chgs), 2) if chgs else None,
+            "total_fund": round(sum(e["funds"]), 0) if e["funds"] else None,
+            "has_fund": bool(e["funds"]),
+            "top_tags": [t for t, _ in top_tags],
+        })
+    items.sort(key=lambda x: (x["days"], x["last_date"],
+                              x["avg_chg"] if x["avg_chg"] is not None else -999),
+               reverse=True)
+    return {
+        "start": _iso(start), "end": _iso(end), "days": days,
+        "snapshot_days": len(all_dates),
+        "dates": list(reversed(all_dates)),
+        "items": items,
+        "by_date": by_date,
+    }
