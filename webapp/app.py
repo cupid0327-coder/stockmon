@@ -19,6 +19,7 @@ import re
 
 from . import auth, baseline_gen, config, db, mailer, quotes as quotes_mod
 from . import review as review_mod
+from . import etf_flow as etf_flow_mod
 from .scheduler import get_scheduler, detector_module
 
 logging.basicConfig(level=logging.INFO,
@@ -853,6 +854,26 @@ def review_mainlines(days: int = 30, end: str = "",
     days = max(1, min(365, days))
     d = _parse_review_date(end)
     return review_mod.mainline_history(conn, days, d)
+
+
+@app.get("/api/review/etf-flow")
+def review_etf_flow(date: str = "", refresh: int = 0,
+                    user=Depends(current_user), conn=Depends(get_conn)):
+    """宽基 ETF 资金动向（疑似国家队）：当日明细 + 脉冲时间线。"""
+    d = _parse_review_date(date)
+    try:
+        return etf_flow_mod.get_flow(conn, d, force=bool(refresh))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/review/etf-flow/history")
+def review_etf_flow_history(days: int = 30, end: str = "",
+                            user=Depends(current_user), conn=Depends(get_conn)):
+    """历史 ETF 资金力度：区间按日汇总 + 按 ETF 聚合。"""
+    days = max(1, min(365, days))
+    d = _parse_review_date(end)
+    return etf_flow_mod.flow_history(conn, days, d)
 
 
 @app.post("/api/review/holdings")

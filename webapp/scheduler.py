@@ -50,6 +50,7 @@ class Scheduler:
         self._thread = None
         self._last_weekly = None  # date str of last Saturday baseline refresh
         self._last_review_archive = None  # date str of last full review snapshot
+        self._last_etf_archive = None     # date str of last complete ETF flow archive
 
     # ---- baseline refresh (Saturday morning, Beijing) ----
     def _weekly_refresh_due(self, now):
@@ -192,7 +193,25 @@ class Scheduler:
                     self._archive_review(conn, now)
                 except Exception as e:
                     log.warning("review archive failed: %s", e)
+                try:
+                    self._archive_etf_flow(conn, now)
+                except Exception as e:
+                    log.warning("etf flow archive failed: %s", e)
             conn.close()
+
+    def _archive_etf_flow(self, conn, now):
+        """A 股收盘窗口留档当日宽基 ETF 资金数据（份额 / 成交额 / 脉冲）。"""
+        from . import etf_flow
+        d = now.date()
+        # 15:05 之前 review_date 仍是上一交易日：只留收盘后的完整快照
+        if d > etf_flow.review_mod.review_date(now):
+            return
+        key = d.isoformat()
+        if self._last_etf_archive == key:
+            return
+        payload = etf_flow.get_flow(conn, d)
+        if not (payload.get("notes") or []):
+            self._last_etf_archive = key
 
     def _archive_review(self, conn, now):
         """在 A 股收盘窗口留档当日复盘快照（review_snapshots）。

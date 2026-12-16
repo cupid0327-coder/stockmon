@@ -2169,6 +2169,179 @@ async function loadMainlineHistory(days) {
   }
 }
 
+function rvEtfSummaryHTML(d) {
+  const s = d.summary;
+  if (!s) return `<div class="rv-empty">该日期暂无 ETF 资金数据</div>`;
+  const netCls = !s.has_net ? "flat" : s.net_subscribe > 0 ? "up" : s.net_subscribe < 0 ? "down" : "flat";
+  const pulseCls = s.burst_buy > s.burst_sell ? "up" : s.burst_sell > s.burst_buy ? "down" : "flat";
+  const cards = [
+    { k: "合计成交额", v: fmtAmount(s.amount), cls: "flat",
+      sub: s.avg_amount20 ? `近20日均 ${fmtAmount(s.avg_amount20)} · 放量 ${s.ratio ?? "--"}×` : "近20日基线不足" },
+    { k: "份额净申赎", v: s.has_net ? fmtFund(s.net_subscribe) : "--", cls: netCls,
+      sub: s.has_net ? "份额变化 × 当日均价（一级市场口径）" : (d.shares_from ? `份额记录自 ${d.shares_from} 起` : "尚无份额记录") },
+    { k: "放量脉冲（买 / 卖）", v: `${fmtAmount(s.burst_buy)} / ${fmtAmount(s.burst_sell)}`, cls: pulseCls,
+      sub: `买 ${s.buy_cnt} 只 · 卖 ${s.sell_cnt} 只 · 共 ${s.etf_cnt} 只` },
+    { k: "判定（疑似口径）", v: s.label, cls: s.cls, sub: `评分 ${s.score} · 阈值见下方说明` },
+  ];
+  return cards.map(c => `<div class="rv-ov-card">
+      <span class="rv-ov-k">${c.k}</span>
+      <b class="rv-ov-v rv-c-${c.cls}">${esc(c.v)}</b>
+      <span class="rv-ov-sub">${esc(c.sub)}</span>
+    </div>`).join("");
+}
+
+function rvEtfTimelineHTML(timeline) {
+  if (!timeline || !timeline.length) {
+    return `<div class="rv-empty">当日无明显放量脉冲（阈值：单位时间成交额 ≥ 近 20 日日均 × 4）</div>`;
+  }
+  const cls = dir => dir === "疑似买入" ? "up" : dir === "疑似卖出" ? "down" : "flat";
+  return timeline.map(t => `<div class="rv-etf-tl-row">
+      <b class="num">${esc(t.time)}</b>
+      <span class="rv-pill rv-${cls(t.dir)}">${esc(t.dir)}</span>
+      <b class="num ${cls(t.dir)}">${fmtAmount(t.amount)}</b>
+      <span class="rv-etf-tl-names">${esc((t.names || []).join(" · "))}</span>
+    </div>`).join("");
+}
+
+function rvEtfTableHTML(items) {
+  if (!items || !items.length) return `<div class="rv-empty">暂无 ETF 明细</div>`;
+  const head = `<div class="rv-etf-tr rv-etf-th">
+      <span>ETF</span><span>涨跌</span><span>成交额</span><span class="rv-etf-c-ratio">放量</span>
+      <span>净申赎</span><span class="rv-etf-c-burst">脉冲 买/卖</span><span>判定</span></div>`;
+  return `<div class="rv-etf-tbl">${head}${items.map(it => {
+    const chgCls = chgClass(it.chg_pct);
+    const ratioCls = it.ratio == null ? "mut" : it.ratio >= 1.5 ? "up" : it.ratio < 0.8 ? "mut" : "";
+    const netCls = it.net_subscribe == null ? "mut" : it.net_subscribe > 0 ? "up" : it.net_subscribe < 0 ? "down" : "flat";
+    const vCls = it.verdict === "疑似买入" ? "up" : it.verdict === "疑似卖出" ? "down" : "flat";
+    const bursts = it.bursts || [];
+    const bLine = bursts.length
+      ? `<div class="rv-etf-bursts">${bursts.slice(0, 6).map(b =>
+          `<span class="rv-etf-burst ${b.dir === "下砸" ? "is-sell" : "is-buy"}"><b class="num">${esc(b.start)}${b.end !== b.start ? "–" + esc(b.end) : ""}</b> ${fmtAmount(b.amount)} ${esc(b.dir)}${b.tail ? " · 尾盘" : ""}</span>`).join("")}${bursts.length > 6 ? `<span class="rv-sub-note">+${bursts.length - 6}</span>` : ""}</div>`
+      : "";
+    return `<div class="rv-etf-row">
+      <div class="rv-etf-tr">
+        <span class="rv-etf-name"><span class="rv-etf-grp">${esc(it.group || "")}</span><b>${esc(it.name)}</b><i class="num">${esc(it.code)}</i></span>
+        <span class="num ${chgCls}">${fmtSigned(it.chg_pct)}</span>
+        <span class="num">${fmtAmount(it.amount)}</span>
+        <span class="num rv-etf-c-ratio ${ratioCls}">${it.ratio == null ? "--" : it.ratio + "×"}</span>
+        <span class="num ${netCls}">${it.net_subscribe == null ? "--" : fmtFund(it.net_subscribe)}</span>
+        <span class="num rv-etf-c-burst">${(it.burst_buy || it.burst_sell) ? `${fmtAmount(it.burst_buy)} / ${fmtAmount(it.burst_sell)}` : "--"}</span>
+        <span><span class="rv-pill rv-${vCls}">${esc(it.verdict)}</span></span>
+      </div>${bLine}</div>`;
+  }).join("")}</div>`;
+}
+
+function rvEtfFlowHistoryHTML(h) {
+  const days = h.dates || [];
+  const meta = $("#rv-etf-hist-meta");
+  if (meta) {
+    const t = h.totals;
+    meta.textContent = days.length && t
+      ? `${h.start} ~ ${h.end} · 数据 ${h.data_days} 天 · 区间成交 ${fmtAmount(t.amount)} · 平均放量 ${t.ratio ?? "--"}× · 脉冲 买 ${fmtAmount(t.burst_buy)} / 卖 ${fmtAmount(t.burst_sell)} · 买入日 ${t.buy_days} / 卖出日 ${t.sell_days}`
+      : `${h.start} ~ ${h.end} · 暂无数据`;
+  }
+  const box = $("#rv-etf-hist");
+  const byBox = $("#rv-etf-bycode");
+  if (!days.length) {
+    box.innerHTML = `<div class="rv-empty">所选区间暂无 ETF 资金数据（仅交易日采集）</div>`;
+    if (byBox) byBox.innerHTML = "";
+    return;
+  }
+  const head = `<div class="rv-etf-hr rv-etf-hth">
+      <span>日期</span><span class="num">成交额</span><span class="num rv-etf-c-ratio">放量</span>
+      <span class="num">净申赎</span><span class="num rv-etf-c-burst">脉冲 买/卖</span><span class="rv-etf-hth-c">判定</span></div>`;
+  box.innerHTML = head + days.map(d => {
+    const net = d.has_net
+      ? `<span class="num ${d.net_subscribe > 0 ? "up" : d.net_subscribe < 0 ? "down" : "flat"}">${fmtFund(d.net_subscribe)}</span>`
+      : `<span class="num mut">--</span>`;
+    const pulse = d.has_bursts
+      ? `<span class="num"><i class="up">${fmtAmount(d.burst_buy)}</i> / <i class="down">${fmtAmount(d.burst_sell)}</i></span>`
+      : `<span class="num mut">--</span>`;
+    return `<div class="rv-etf-hr">
+      <b class="num">${esc(String(d.date).slice(5))}</b>
+      <span class="num">${fmtAmount(d.amount)}</span>
+      <span class="num rv-etf-c-ratio">${d.ratio == null ? "--" : d.ratio + "×"}</span>
+      ${net}
+      <span class="num rv-etf-c-burst">${pulse}</span>
+      <span class="rv-pill rv-${d.cls}">${esc(d.label)}</span>
+    </div>`;
+  }).join("");
+  if (byBox) {
+    const byCode = (h.by_code || []).slice().sort((a, b) =>
+      ((b.burst_buy || 0) + Math.abs(b.net_subscribe || 0)) -
+      ((a.burst_buy || 0) + Math.abs(a.net_subscribe || 0))).slice(0, 6);
+    byBox.innerHTML = byCode.length
+      ? `<div class="rv-sub-head rv-etf-bc-head">按 ETF 聚合（区间 · 取前 6）</div><div class="rv-etf-bc">${byCode.map(c => `<span class="rv-chip">
+          <b>${esc(c.name)}</b>
+          ${c.net_subscribe != null ? `<i class="num ${c.net_subscribe > 0 ? "up" : c.net_subscribe < 0 ? "down" : "flat"}">净 ${fmtFund(c.net_subscribe)}</i>` : ""}
+          <i class="num up">买 ${fmtAmount(c.burst_buy)}</i>
+          <i class="num down">卖 ${fmtAmount(c.burst_sell)}</i>
+          <em>均放量 ${c.avg_ratio ?? "--"}× · 买 ${c.buy_days} 天 / 卖 ${c.sell_days} 天</em>
+        </span>`).join("")}</div>`
+      : "";
+  }
+}
+
+let etfFlowSeq = 0;
+let etfHistSeq = 0;
+let etfHistDays = 30;
+let etfPinnedDate = "";   // 用户在复盘页显式选了历史日期时，ETF 资金跟随该日期；否则用「当天」（盘中实时）
+
+function renderEtfFlow(d) {
+  const meta = $("#rv-etf-meta");
+  if (meta) {
+    meta.textContent = `${d.date}${d.asof ? " · 更新 " + String(d.asof).slice(11, 16) : ""}${d.shares_from ? " · 份额记录自 " + d.shares_from : ""}`;
+  }
+  const notes = $("#rv-etf-notes");
+  if (notes) {
+    if (d.notes && d.notes.length) {
+      notes.hidden = false;
+      notes.innerHTML = d.notes.map(n => `<span>${esc(n)}</span>`).join("");
+    } else notes.hidden = true;
+  }
+  $("#rv-etf-summary").innerHTML = rvEtfSummaryHTML(d);
+  $("#rv-etf-timeline").innerHTML = rvEtfTimelineHTML(d.timeline);
+  $("#rv-etf-table").innerHTML = rvEtfTableHTML(d.items);
+}
+
+async function loadEtfFlow(force = false) {
+  const box = $("#rv-etf-summary");
+  if (!box) return;
+  const seq = ++etfFlowSeq;
+  box.innerHTML = `<div class="rv-sub-note">加载中…</div>`;
+  try {
+    const q = new URLSearchParams();
+    if (etfPinnedDate) q.set("date", etfPinnedDate);
+    if (force) q.set("refresh", "1");
+    const d = await api("/api/review/etf-flow" + (q.toString() ? "?" + q.toString() : ""));
+    if (seq !== etfFlowSeq) return;
+    renderEtfFlow(d);
+    loadEtfFlowHistory();
+  } catch (e) {
+    if (seq !== etfFlowSeq) return;
+    $("#rv-etf-meta").textContent = "";
+    $("#rv-etf-timeline").innerHTML = "";
+    $("#rv-etf-table").innerHTML = "";
+    box.innerHTML = `<div class="rv-empty">${esc(e.message || "ETF 资金数据加载失败")}</div>`;
+  }
+}
+
+async function loadEtfFlowHistory() {
+  const box = $("#rv-etf-hist");
+  if (!box) return;
+  const seq = ++etfHistSeq;
+  try {
+    const q = new URLSearchParams({ days: String(etfHistDays) });
+    if (etfPinnedDate) q.set("end", etfPinnedDate);
+    const h = await api("/api/review/etf-flow/history?" + q.toString());
+    if (seq !== etfHistSeq) return;
+    rvEtfFlowHistoryHTML(h);
+  } catch (e) {
+    if (seq !== etfHistSeq) return;
+    box.innerHTML = `<div class="rv-empty">${esc(e.message || "历史资金力度加载失败")}</div>`;
+  }
+}
+
 function rvHistoryHTML(items, cur) {
   if (!items || !items.length) return `<div class="rv-empty">暂无历史复盘快照 —— 每个交易日首次打开复盘会自动留档</div>`;
   return items.map(it => `<button type="button" class="rv-hist-item${it.date === cur ? " is-active" : ""}" data-rv-date="${esc(it.date)}">
@@ -2244,6 +2417,7 @@ async function loadReview(refresh = false) {
   renderReview(data);
   loadReviewHistory();
   loadMainlineHistory();
+  loadEtfFlow(refresh);
 }
 
 async function loadReviewHistory() {
@@ -2293,9 +2467,11 @@ function initReview() {
     const v = e.target.value;
     if (!v) return;
     reviewDate = v;
+    etfPinnedDate = v;
     loadReview().catch(err => {
       toast(err.message, true);
       reviewDate = reviewState ? reviewState.date : "";
+      etfPinnedDate = reviewDate;
       if (reviewState) renderReview(reviewState);
     });
   });
@@ -2303,6 +2479,11 @@ function initReview() {
   $$("#rv-ml-range [data-days]").forEach(btn => btn.addEventListener("click", () => {
     $$("#rv-ml-range [data-days]").forEach(b => b.classList.toggle("is-active", b === btn));
     loadMainlineHistory(Number(btn.dataset.days));
+  }));
+  $$("#rv-etf-range [data-days]").forEach(btn => btn.addEventListener("click", () => {
+    $$("#rv-etf-range [data-days]").forEach(b => b.classList.toggle("is-active", b === btn));
+    etfHistDays = Number(btn.dataset.days);
+    loadEtfFlowHistory();
   }));
   $("#rv-hold-form").addEventListener("submit", async e => {
     e.preventDefault();
@@ -2333,6 +2514,7 @@ function initReview() {
     const hist = e.target.closest("[data-rv-date]");
     if (hist) {
       reviewDate = hist.dataset.rvDate;
+      etfPinnedDate = reviewDate;
       loadReview().catch(err => toast(err.message, true));
       return;
     }
@@ -2398,7 +2580,7 @@ function nav(name) {
   $$(".rail-item, .tab").forEach(b => b.classList.toggle("is-active", b.dataset.nav === name));
   if (name === "dashboard") { loadDashboard(); loadEvents(); }
   if (name === "watchlist") loadWatchlist();
-  if (name === "review") loadReview().catch(e => toast(e.message, true));
+  if (name === "review") { etfPinnedDate = ""; loadReview().catch(e => toast(e.message, true)); }
   if (name === "logs") loadRuns();
   if (name === "admin") { loadAdmin(); loadMailSettings(); }
   history.replaceState(null, "", "#/" + name);

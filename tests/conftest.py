@@ -22,7 +22,8 @@ from webapp import config, db  # noqa: E402
 
 _TABLES = ("events", "instrument_status", "instruments", "sessions",
            "users", "runs", "settings", "cache_blob",
-           "review_holdings", "review_plans", "review_snapshots")
+           "review_holdings", "review_plans", "review_snapshots",
+           "etf_flow_daily")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -46,6 +47,12 @@ def clean_db():
             conn.commit()
         finally:
             conn.close()
+        # 登录限流计数是进程内全局的，不随库清空：用例之间互相影响会偶发 429
+        try:
+            from webapp import auth
+            auth._login_hits.clear()
+        except Exception:
+            pass
     wipe()
     yield
     wipe()

@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0a0a0c">
 <title>STOCKMON — 年线破位监控</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ff5449' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 9L9 3l-3 9H2'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=5">
+<link rel="stylesheet" href="/static/style.css?v=6">
 </head>
 <body>
 
@@ -201,6 +201,37 @@
         <div id="rv-us" class="rv-us-row"></div>
         <div id="rv-breadth" class="rv-breadth"></div>
         <div id="rv-step1-reasons" class="rv-reasons"></div>
+        <div class="rv-etf">
+          <div class="rv-etf-head">
+            <div class="rv-sub-head">宽基 ETF 资金动向 · 疑似国家队</div>
+            <div id="rv-etf-meta" class="rv-sub-note"></div>
+          </div>
+          <div id="rv-etf-notes" class="rv-notes" hidden></div>
+          <div id="rv-etf-summary" class="rv-etf-summary"></div>
+          <div class="rv-etf-block">
+            <div class="rv-sub-head">当日放量脉冲时间线（5 分钟聚合）</div>
+            <div id="rv-etf-timeline" class="rv-etf-timeline"></div>
+          </div>
+          <div class="rv-etf-block">
+            <div class="rv-sub-head">ETF 明细（份额变化 / 成交额 / 放量脉冲时点）</div>
+            <div id="rv-etf-table"></div>
+          </div>
+          <div class="rv-etf-block">
+            <div class="rv-etf-hist-head">
+              <div class="rv-sub-head">历史资金力度（按日）</div>
+              <div class="rv-range" id="rv-etf-range" role="group" aria-label="统计区间">
+                <button type="button" class="rv-range-btn" data-days="7">近 7 天</button>
+                <button type="button" class="rv-range-btn" data-days="14">近 14 天</button>
+                <button type="button" class="rv-range-btn is-active" data-days="30">近 30 天</button>
+                <button type="button" class="rv-range-btn" data-days="60">近 60 天</button>
+              </div>
+            </div>
+            <div id="rv-etf-hist-meta" class="rv-sub-note"></div>
+            <div id="rv-etf-hist" class="rv-etf-hist"></div>
+            <div id="rv-etf-bycode"></div>
+          </div>
+          <div class="rv-sub-note rv-etf-tip">口径：份额变化 = 一级市场净申赎（T+1 披露口径，对比上一有份额记录的交易日）；放量脉冲 = 单位时间成交额 ≥ 近 20 日日均单位时间成交额 × 4（相邻放量合并成段；拉升/托底记疑似买入，下砸记疑似卖出）；公开行情无法确认买方身份，结论均为「疑似」，不构成投资建议。</div>
+        </div>
         <textarea id="rv-note-market" class="rv-note" data-note="market" rows="2"
           placeholder="本步备注（可选）：量能变化、领涨/领跌方向、指数与情绪的背离……"></textarea>
       </div>
@@ -521,6 +552,7 @@
         <div class="guide-sec">
           <h3>每日复盘五步法（复盘页）</h3>
           <div class="guide-row"><div class="guide-k">1 看大盘 · 档位</div><div class="guide-v">主要指数（上证/深证/创业板/沪深300）均涨幅：≥+1.5% 记 +2、≥+0.5% 记 +1、±0.5% 内 0、≤−0.5% 记 −1、≤−1.5% 记 −2；上涨家数占比：≥70% +2、≥55% +1、30%–45% −1、&lt;30% −2；涨停−跌停 ≥40 +1、≤−10 −1。总分 ≥4 <b>强势</b>、≥2 <b>偏强</b>、−1~1 <b>震荡</b>、−3~−2 <b>偏弱</b>、≤−4 <b>弱势</b>。广度缺失时只用指数判定并注明。</div></div>
+          <div class="guide-row"><div class="guide-k">1 看大盘 · 宽基 ETF 资金（疑似国家队）</div><div class="guide-v">公开行情没有买方身份，这里用两类公开可测信号推断：① <b>份额净申赎</b> = 相邻交易日份额之差 × 当日均价（份额来自腾讯行情，T+1 披露口径；份额增加 = 一级市场净申购，减少 = 净赎回）；② <b>盘中放量脉冲</b> = 单位时间成交额 ≥ 近 20 日日均单位时间成交额 × 4（当日用 1 分钟分时，历史日用 5 分钟 K 线；绝对下限 1 分钟 2000 万 / 5 分钟 5000 万），相邻放量合并成段，段内涨跌幅 ≥+0.15% 记拉升、≤−0.15% 记下砸、其余记托底；拉升与托底计入疑似买入脉冲，下砸计入疑似卖出脉冲。单只判定：净申赎 ≥±1 亿 或 脉冲方向 ≥2 亿且为反向 2 倍 → 疑似买入/卖出；市场级：净申赎 ≥50 亿 / ≥10 亿 或 脉冲 ≥80 亿 / ≥20 亿 → 强 / 弱。当日盘中每 5 分钟刷新、15:05 后定稿；历史 20 个交易日由 5 分钟 K 线回填成交额与脉冲（无份额）。</div></div>
           <div class="guide-row"><div class="guide-k">2 找主线 · 候选</div><div class="guide-v">板块（行业/概念）同时满足 <b>涨幅 ≥2% + 主力净流入 &gt;0 + 上涨家数占比 ≥60%</b> 进入主线候选，按涨幅排序取前 6；与历史快照比对标记「连续 N 日」。新浪兜底口径无资金/广度字段时改按 <b>涨幅 ≥2.5%</b> 筛选并在标签注明「缺资金/广度数据」。真主线仍需次日看持续性。</div></div>
           <div class="guide-row"><div class="guide-k">2 找主线 · 历史统计</div><div class="guide-v">按近 7/14/30/60 天的复盘快照统计每个题材作为主线候选<b>上榜的日期</b>、上榜天数、最长连续与当前连续天数、区间均涨与累计主力净流入，并按日期列出当日候选。连续 = 相邻快照日且自然日间隔 ≤4 天（长假不连算）；全空降级快照不参与统计。数据来自每个交易日的复盘快照（收盘窗口自动留档）。</div></div>
           <div class="guide-row"><div class="guide-k">3 辨情绪 · 温度</div><div class="guide-v">50 为基准：涨停 ≥80 +15 / ≥60 +10 / ≥40 +5 / &lt;20 −10；跌停 0 +5 / 6–15 −8 / &gt;15 −15；炸板率 ≤20% +8 / ≤30% +4 / ≤40% −2 / &gt;40% −10；连板高度 ≥6 +10 / ≥4 +5 / 3 +2 / ≤2 −5；昨日涨停今日均涨 ≥3% +10 / ≥1% +5 / &lt;0 −8；上涨家数占比 ≥70% +8 / ≥55% +4 / &lt;45% −4 / &lt;30% −8。总分 0–100：≥80 <b>亢奋</b>、≥65 <b>活跃</b>、≥45 <b>中性</b>、≥30 <b>低迷</b>、&lt;30 <b>冰点</b>。</div></div>
@@ -608,6 +640,6 @@
 </div>
 
 <script src="/static/icons.js?v=4"></script>
-<script src="/static/app.js?v=5"></script>
+<script src="/static/app.js?v=6"></script>
 </body>
 </html>

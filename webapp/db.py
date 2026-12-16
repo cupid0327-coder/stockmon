@@ -121,6 +121,30 @@ CREATE TABLE IF NOT EXISTS review_snapshots (
     payload_json TEXT NOT NULL,
     created_at   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS etf_flow_daily (
+    date          TEXT NOT NULL,
+    code          TEXT NOT NULL,
+    name          TEXT,
+    grp           TEXT,
+    close         REAL,
+    prev_close    REAL,
+    chg_pct       REAL,
+    amount        REAL,
+    volume        REAL,
+    shares        REAL,
+    shares_delta  REAL,
+    net_subscribe REAL,
+    avg_amount20  REAL,
+    ratio         REAL,
+    bursts_json   TEXT,
+    burst_buy     REAL,
+    burst_sell    REAL,
+    verdict       TEXT,
+    source        TEXT,
+    ok            INTEGER NOT NULL DEFAULT 0,
+    updated_at    TEXT,
+    PRIMARY KEY (date, code)
+);
 """
 
 
