@@ -23,7 +23,7 @@ from webapp import config, db  # noqa: E402
 _TABLES = ("events", "instrument_status", "instruments", "sessions",
            "users", "runs", "settings", "cache_blob",
            "review_holdings", "review_plans", "review_snapshots",
-           "etf_flow_daily")
+           "review_pnl_daily", "etf_flow_daily")
 
 
 @pytest.fixture(scope="session", autouse=True)

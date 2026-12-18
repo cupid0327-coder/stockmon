@@ -145,6 +145,17 @@ CREATE TABLE IF NOT EXISTS etf_flow_daily (
     updated_at    TEXT,
     PRIMARY KEY (date, code)
 );
+CREATE TABLE IF NOT EXISTS review_pnl_daily (
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    date         TEXT NOT NULL,
+    market_value REAL,
+    cost_value   REAL,
+    today_pnl    REAL,
+    total_pnl    REAL,
+    detail_json  TEXT NOT NULL DEFAULT '[]',
+    updated_at   TEXT,
+    PRIMARY KEY (user_id, date)
+);
 """
 
 

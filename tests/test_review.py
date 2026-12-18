@@ -358,6 +358,140 @@ def test_review_holdings_are_per_user(client, monkeypatch):
     assert client.delete(f"/api/review/holdings/{hid}").status_code == 404
 
 
+def _patch_holdings_env(monkeypatch, quotes):
+    monkeypatch.setattr(review, "collect_auto", lambda c, d: _auto_fixture())
+    monkeypatch.setattr(baseline_gen, "resolve", lambda m, c: {
+        "code": c, "name": "测试股" + c, "sina_code": "sh" + c,
+        "secid": "1." + c, "volume_waived": 0})
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes",
+                        lambda rows: (quotes, False))
+
+
+def test_holdings_shares_defaults_and_daily_pnl(client, monkeypatch):
+    """持仓数量 + 默认止损/止盈 + 当日/累计盈亏 + 每日盈亏统计。"""
+    _make_user()
+    _login(client)
+    quotes = {
+        "sh600519": {"price": 110.0, "prev_close": 105.0, "day_change_pct": 4.76},
+        "sh600000": {"price": 50.0, "prev_close": 49.0, "day_change_pct": 2.04},
+    }
+    _patch_holdings_env(monkeypatch, quotes)
+
+    # 默认止损/止盈：-8% / +15%
+    d = client.get("/api/review/holdings/defaults").json()
+    assert d == {"stop_loss_pct": 8.0, "take_profit_pct": 15.0}
+
+    # 成本 100、数量 1000，止损/止盈留空 → 自动套用默认比例
+    r = client.post("/api/review/holdings", json={
+        "code": "600519", "cost": 100, "shares": 1000})
+    assert r.status_code == 200, r.text
+    hrow = r.json()["holding"]
+    assert hrow["shares"] == 1000
+    assert hrow["stop_loss"] == pytest.approx(92.0)
+    assert hrow["take_profit"] == pytest.approx(115.0)
+
+    body = client.get("/api/review").json()
+    h = body["step4"]["holdings"][0]
+    assert h["shares"] == 1000 and h["prev_close"] == 105.0
+    assert h["market_value"] == pytest.approx(110000.0)
+    assert h["cost_value"] == pytest.approx(100000.0)
+    assert h["today_pnl"] == pytest.approx(5000.0)     # (110-105)*1000
+    assert h["total_pnl"] == pytest.approx(10000.0)    # (110-100)*1000
+    assert h["pnl_pct"] == pytest.approx(10.0)
+    s = body["step4"]["summary"]
+    assert s["today_pnl"] == pytest.approx(5000.0)
+    assert s["today_pnl_pct"] == pytest.approx(4.76, abs=0.01)   # 5000 / (110000-5000)
+    assert s["total_pnl"] == pytest.approx(10000.0)
+    assert s["total_pnl_pct"] == pytest.approx(10.0)
+    assert s["market_value"] == pytest.approx(110000.0)
+    assert s["shares_missing"] == 0
+    assert body["step4"]["defaults"] == {"stop_loss_pct": 8.0, "take_profit_pct": 15.0}
+
+    # 打开复盘页即留档当日盈亏，并可按区间查询
+    hist = body["step4"]["pnl_history"]
+    assert hist["count"] == 1
+    row = hist["items"][0]
+    assert row["date"] == body["date"]
+    assert row["today_pnl"] == pytest.approx(5000.0)
+    assert row["total_pnl"] == pytest.approx(10000.0)
+    api_hist = client.get("/api/review/holdings/pnl-history?days=7").json()
+    assert api_hist["count"] == 1
+    assert api_hist["items"][0]["market_value"] == pytest.approx(110000.0)
+
+    # 修改默认比例 → 新持仓按新比例；非法值 400
+    r = client.put("/api/review/holdings/defaults",
+                   json={"stop_loss_pct": 10, "take_profit_pct": 20})
+    assert r.status_code == 200
+    assert r.json() == {"stop_loss_pct": 10.0, "take_profit_pct": 20.0}
+    assert client.put("/api/review/holdings/defaults", json={"stop_loss_pct": 0}).status_code == 400
+    assert client.put("/api/review/holdings/defaults", json={"stop_loss_pct": 60}).status_code == 400
+    assert client.put("/api/review/holdings/defaults", json={"take_profit_pct": -1}).status_code == 400
+    r = client.post("/api/review/holdings", json={"code": "600000", "cost": 50, "shares": 200})
+    assert r.status_code == 200
+    assert r.json()["holding"]["stop_loss"] == pytest.approx(45.0)
+    assert r.json()["holding"]["take_profit"] == pytest.approx(60.0)
+    # 显式填写的止损/止盈不被默认覆盖
+    r = client.post("/api/review/holdings", json={
+        "code": "600036", "cost": 30, "stop_loss": 28, "take_profit": 36})
+    assert r.json()["holding"]["stop_loss"] == 28 and r.json()["holding"]["take_profit"] == 36
+
+    body = client.get("/api/review").json()
+    s = body["step4"]["summary"]
+    # 600000：今日 (50-49)*200=200，累计 (50-50)*200=0，市值 10000；600036 无数量不计金额
+    assert s["today_pnl"] == pytest.approx(5200.0)
+    assert s["total_pnl"] == pytest.approx(10000.0)
+    assert s["market_value"] == pytest.approx(120000.0)
+    assert s["shares_missing"] == 1
+    assert body["step4"]["holdings"][2]["today_pnl"] is None
+
+
+def test_holdings_patch_cost_fills_defaults_and_shares(client, monkeypatch):
+    """后补成本价时按默认比例补齐空的止损/止盈；显式清空不再自动补。"""
+    _make_user()
+    _login(client)
+    _patch_holdings_env(monkeypatch, {})
+    r = client.post("/api/review/holdings", json={"code": "600000"})
+    hid = r.json()["holding"]["id"]
+    assert r.json()["holding"]["stop_loss"] is None
+    assert r.json()["holding"]["take_profit"] is None
+    r = client.patch(f"/api/review/holdings/{hid}", json={"cost": 50, "shares": 100})
+    h = r.json()["holding"]
+    assert h["shares"] == 100 and h["cost"] == 50
+    assert h["stop_loss"] == pytest.approx(46.0) and h["take_profit"] == pytest.approx(57.5)
+    # 显式清空止损价 → 保留为空，不再自动补
+    r = client.patch(f"/api/review/holdings/{hid}", json={"stop_loss": None})
+    assert r.json()["holding"]["stop_loss"] is None
+    # 持仓数量必须为正数
+    assert client.patch(f"/api/review/holdings/{hid}", json={"shares": -5}).status_code == 400
+
+
+def test_archive_all_pnl_overwrites_same_day(conn, monkeypatch):
+    """每日盈亏按用户+日期一行覆盖写：同日多次留档不产生多行。"""
+    uid = _make_user()
+    conn.execute(
+        "INSERT INTO review_holdings (user_id, market, code, name, sina_code, "
+        "secid, cost, shares, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (uid, "cn_stock", "600519", "贵州茅台", "sh600519", "1.600519",
+         100, 1000, "2026-12-18T00:00:00"))
+    conn.commit()
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes", lambda rows: ({
+        "sh600519": {"price": 110.0, "prev_close": 105.0, "day_change_pct": 4.76},
+    }, False))
+    s = review.archive_all_pnl(conn, date(2026, 12, 18))
+    assert s[uid]["today_pnl"] == pytest.approx(5000.0)
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes", lambda rows: ({
+        "sh600519": {"price": 112.0, "prev_close": 110.0, "day_change_pct": 1.82},
+    }, False))
+    s = review.archive_all_pnl(conn, date(2026, 12, 18))
+    assert s[uid]["today_pnl"] == pytest.approx(2000.0)
+    rows = conn.execute("SELECT * FROM review_pnl_daily WHERE user_id = ?",
+                        (uid,)).fetchall()
+    assert len(rows) == 1 and rows[0]["today_pnl"] == pytest.approx(2000.0)
+    # 区间查询：命中当天，区间外不返回
+    assert review.pnl_history(conn, uid, 7, date(2026, 12, 18))["count"] == 1
+    assert review.pnl_history(conn, uid, 7, date(2027, 1, 20))["count"] == 0
+
+
 def test_review_rejects_future_plan_date(client):
     _make_user()
     _login(client)

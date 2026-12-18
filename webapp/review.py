@@ -1120,9 +1120,18 @@ def evaluate_holdings(conn, user_id, rows=None):
     for r in rows:
         q = qmap.get(str(r["sina_code"])) or {}
         price = q.get("price")
+        prev_close = q.get("prev_close")
         chg = q.get("day_change_pct")
         cost, stop, target = r["cost"], r["stop_loss"], r["take_profit"]
+        shares = r["shares"]
         pnl = round((price / cost - 1) * 100, 2) if (price and cost) else None
+        # 金额口径：数量 × 价格差；数量未填时金额类指标为 None（只保留百分比）
+        market_value = round(price * shares, 2) if (price and shares) else None
+        cost_value = round(cost * shares, 2) if (cost and shares) else None
+        today_pnl = (round((price - prev_close) * shares, 2)
+                     if (price and prev_close and shares) else None)
+        total_pnl = (round((price - cost) * shares, 2)
+                     if (price and cost and shares) else None)
         stop_hit = bool(price and stop and price <= stop)
         target_hit = bool(price and target and price >= target)
         stop_dist = round((price / stop - 1) * 100, 2) if (price and stop) else None
@@ -1144,12 +1153,14 @@ def evaluate_holdings(conn, user_id, rows=None):
         out.append({
             "id": r["id"], "market": r["market"], "code": r["code"],
             "name": r["name"] or (w or {}).get("name") or r["code"],
-            "cost": cost, "shares": r["shares"],
+            "cost": cost, "shares": shares,
             "stop_loss": stop, "take_profit": target,
             "thesis": r["thesis"] or "", "note": r["note"] or "",
-            "price": price, "change_pct": chg,
+            "price": price, "prev_close": prev_close, "change_pct": chg,
             "volume_ratio": q.get("volume_ratio"),
             "pnl_pct": pnl,
+            "market_value": market_value, "cost_value": cost_value,
+            "today_pnl": today_pnl, "total_pnl": total_pnl,
             "stop_hit": stop_hit, "target_hit": target_hit,
             "stop_dist_pct": stop_dist,
             "state": state, "state_cls": cls,
@@ -1167,7 +1178,23 @@ def evaluate_holdings(conn, user_id, rows=None):
     return out
 
 
+def _sum_known(holdings, key):
+    vals = [h.get(key) for h in holdings if h.get(key) is not None]
+    return round(sum(vals), 2) if vals else None
+
+
 def holdings_summary(holdings):
+    """持仓汇总：触发计数 + 金额口径（市值 / 当日盈亏 / 累计盈亏）。"""
+    market_value = _sum_known(holdings, "market_value")
+    cost_value = _sum_known(holdings, "cost_value")
+    today_pnl = _sum_known(holdings, "today_pnl")
+    total_pnl = _sum_known(holdings, "total_pnl")
+    today_pct = total_pct = None
+    if today_pnl is not None and market_value is not None:
+        base = market_value - today_pnl      # 昨收市值
+        today_pct = round(today_pnl / base * 100, 2) if base > 0 else None
+    if total_pnl is not None and cost_value:
+        total_pct = round(total_pnl / cost_value * 100, 2)
     return {
         "count": len(holdings),
         "stopped": sum(1 for h in holdings if h["stop_hit"]),
@@ -1175,7 +1202,125 @@ def holdings_summary(holdings):
         "normal": sum(1 for h in holdings
                       if not h["stop_hit"] and not h["target_hit"]),
         "missing_price": sum(1 for h in holdings if h["price"] is None),
+        "shares_missing": sum(1 for h in holdings if not h.get("shares")),
+        "market_value": market_value, "cost_value": cost_value,
+        "today_pnl": today_pnl, "today_pnl_pct": today_pct,
+        "total_pnl": total_pnl, "total_pnl_pct": total_pct,
     }
+
+
+# ---------------------------------------------------------------- holding defaults
+
+_DEFAULT_SL_PCT = 8.0     # 默认止损：成本价下方 8%
+_DEFAULT_TP_PCT = 15.0    # 默认止盈：成本价上方 15%
+
+
+def holding_defaults(conn, user_id):
+    """用户的默认止损/止盈比例（相对成本价，百分比）。"""
+    sl, tp = _DEFAULT_SL_PCT, _DEFAULT_TP_PCT
+    row = conn.execute("SELECT value FROM settings WHERE key = ?",
+                       (f"review_defaults:{user_id}",)).fetchone()
+    if row:
+        try:
+            v = json.loads(row["value"] or "{}")
+            if v.get("stop_loss_pct") is not None:
+                sl = float(v["stop_loss_pct"])
+            if v.get("take_profit_pct") is not None:
+                tp = float(v["take_profit_pct"])
+        except Exception:
+            pass
+    return {"stop_loss_pct": sl, "take_profit_pct": tp}
+
+
+def save_holding_defaults(conn, user_id, stop_loss_pct=None, take_profit_pct=None):
+    """保存默认止损/止盈比例：止损 (0, 50]，止盈 (0, 1000]。"""
+    cur = holding_defaults(conn, user_id)
+    sl = cur["stop_loss_pct"] if stop_loss_pct is None else float(stop_loss_pct)
+    tp = cur["take_profit_pct"] if take_profit_pct is None else float(take_profit_pct)
+    if not (0 < sl <= 50):
+        raise ValueError("默认止损比例应在 0–50% 之间")
+    if not (0 < tp <= 1000):
+        raise ValueError("默认止盈比例应在 0–1000% 之间")
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (f"review_defaults:{user_id}",
+         json.dumps({"stop_loss_pct": sl, "take_profit_pct": tp})))
+    conn.commit()
+    return {"stop_loss_pct": sl, "take_profit_pct": tp}
+
+
+def default_stop_take(cost, defaults):
+    """按默认比例由成本价推出 (止损价, 止盈价)，保留 3 位小数。"""
+    if not cost or cost <= 0:
+        return None, None
+    sl = round(cost * (1 - defaults["stop_loss_pct"] / 100.0), 3)
+    tp = round(cost * (1 + defaults["take_profit_pct"] / 100.0), 3)
+    return (sl if sl > 0 else None), (tp if tp > 0 else None)
+
+
+# ---------------------------------------------------------------- daily pnl archive
+
+def _pnl_detail(holdings):
+    return [{
+        "id": h["id"], "code": h["code"], "name": h["name"],
+        "shares": h.get("shares"), "price": h.get("price"),
+        "prev_close": h.get("prev_close"), "change_pct": h.get("change_pct"),
+        "market_value": h.get("market_value"),
+        "today_pnl": h.get("today_pnl"), "total_pnl": h.get("total_pnl"),
+        "pnl_pct": h.get("pnl_pct"),
+    } for h in holdings]
+
+
+def archive_pnl(conn, user_id, d, holdings=None):
+    """留档某用户某日的持仓盈亏汇总（每个用户每天一行，覆盖写）。"""
+    if holdings is None:
+        holdings = evaluate_holdings(conn, user_id)
+    if not holdings:
+        return None
+    s = holdings_summary(holdings)
+    conn.execute(
+        "INSERT INTO review_pnl_daily (user_id, date, market_value, cost_value, "
+        "today_pnl, total_pnl, detail_json, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(user_id, date) DO UPDATE SET "
+        "market_value=excluded.market_value, cost_value=excluded.cost_value, "
+        "today_pnl=excluded.today_pnl, total_pnl=excluded.total_pnl, "
+        "detail_json=excluded.detail_json, updated_at=excluded.updated_at",
+        (user_id, _iso(d), s["market_value"], s["cost_value"],
+         s["today_pnl"], s["total_pnl"],
+         json.dumps(_pnl_detail(holdings), ensure_ascii=False),
+         datetime.now().isoformat(timespec="seconds")))
+    conn.commit()
+    return s
+
+
+def archive_all_pnl(conn, d):
+    """调度器用：给所有有持仓的用户留档当日盈亏（单个用户失败不影响其它人）。"""
+    uids = [r["user_id"] for r in conn.execute(
+        "SELECT DISTINCT user_id FROM review_holdings").fetchall()]
+    out = {}
+    for uid in uids:
+        try:
+            s = archive_pnl(conn, uid, d)
+            if s:
+                out[uid] = s
+        except Exception as e:
+            log.info("pnl archive failed for user %s: %s", uid, e)
+    return out
+
+
+def pnl_history(conn, user_id, days=30, end=None):
+    """每日盈亏统计：按日倒序返回留档的市值 / 当日盈亏 / 累计盈亏。"""
+    end = end or review_date()
+    days = max(1, min(365, int(days or 30)))
+    start = end - timedelta(days=days - 1)
+    rows = conn.execute(
+        "SELECT date, market_value, cost_value, today_pnl, total_pnl, updated_at "
+        "FROM review_pnl_daily WHERE user_id = ? AND date BETWEEN ? AND ? "
+        "ORDER BY date DESC", (user_id, _iso(start), _iso(end))).fetchall()
+    items = [dict(r) for r in rows]
+    return {"start": _iso(start), "end": _iso(end), "days": days,
+            "count": len(items), "items": items}
 
 
 # ---------------------------------------------------------------- plan
@@ -1269,6 +1414,12 @@ def build_review(conn, user_id, d=None, force=False):
     auto, cached = get_auto(conn, d, force)
     holdings = evaluate_holdings(conn, user_id)
     plan = load_plan(conn, user_id, d)
+    # 当天打开/刷新复盘即留档当日盈亏（每日盈亏统计的数据来源；历史日期只回放不留档）
+    if d == review_date() and holdings:
+        try:
+            archive_pnl(conn, user_id, d, holdings)
+        except Exception as e:
+            log.info("pnl archive on review failed: %s", e)
     return {
         "date": _iso(d),
         "asof": auto.get("asof"),
@@ -1291,7 +1442,9 @@ def build_review(conn, user_id, d=None, force=False):
                                        "ladder": [], "high": [], "zt_top": [],
                                        "dt_top": [], "prev_zt": None},
         "step4": {"title": "查持仓", "holdings": holdings,
-                  "summary": holdings_summary(holdings)},
+                  "summary": holdings_summary(holdings),
+                  "defaults": holding_defaults(conn, user_id),
+                  "pnl_history": pnl_history(conn, user_id, 14, d)},
         "step5": {"title": "写计划", "plan": plan,
                   "suggestions": build_suggestions(auto, holdings, conn, user_id)},
     }

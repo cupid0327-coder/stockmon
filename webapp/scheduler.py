@@ -72,6 +72,7 @@ class Scheduler:
         self._last_review_archive = None  # date str of last full review snapshot
         self._last_etf_archive = None     # date str of last complete ETF flow archive
         self._last_review_refresh = None  # date str of last clean post-close refresh
+        self._last_pnl_archive = None     # date str of last holdings pnl archive
 
     # ---- post-close review refresh (weekdays ~16:00, Beijing) ----
     def _postclose_refresh_due(self, now):
@@ -194,6 +195,12 @@ class Scheduler:
             except Exception as e:
                 log.warning("postclose review refresh failed: %s", e)
                 notes.append(f"复盘数据刷新失败：{e}")
+            # 持仓每日盈亏：盘后按最终价再留档一次（覆盖 15 点档）
+            try:
+                review_mod.archive_all_pnl(conn, d)
+            except Exception as e:
+                log.warning("postclose pnl archive failed: %s", e)
+                notes.append(f"持仓盈亏留档失败：{e}")
             if notes:
                 log.info("postclose refresh degraded for %s: %s", ds, notes[:3])
             else:
@@ -297,16 +304,23 @@ class Scheduler:
             self._last_etf_archive = key
 
     def _archive_review(self, conn, now):
-        """在 A 股收盘窗口留档当日复盘快照（review_snapshots）。
+        """在 A 股收盘窗口留档当日复盘快照（review_snapshots）与持仓每日盈亏。
 
         15:05 之前 review_date(now) 还指向上一交易日，此时不写；无降级提示
         的快照当日只采一次，有降级（notes 非空）则留给下一轮窗口重试。
+        持仓盈亏（review_pnl_daily）同日只留档一次，盘后 16:00 刷新时再覆盖。
         """
         from . import review as review_mod
         d = now.date()
         if d > review_mod.review_date(now):
             return
         key = d.isoformat()
+        if self._last_pnl_archive != key:
+            try:
+                review_mod.archive_all_pnl(conn, d)
+                self._last_pnl_archive = key
+            except Exception as e:
+                log.warning("holdings pnl archive failed: %s", e)
         if self._last_review_archive == key:
             return
         auto, cached = review_mod.get_auto(conn, d)

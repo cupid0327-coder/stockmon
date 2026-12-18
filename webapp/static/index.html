@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0a0a0c">
 <title>STOCKMON — 年线破位监控</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ff5449' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 9L9 3l-3 9H2'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=7">
+<link rel="stylesheet" href="/static/style.css?v=8">
 </head>
 <body>
 
@@ -323,6 +323,13 @@
           </div>
           <div id="rv-hold-summary"></div>
         </div>
+        <div id="rv-hold-defs" class="rv-hold-defs">
+          <span class="rv-hd-label">默认止损 / 止盈</span>
+          <label class="rv-hd-f"><span>成本下方</span><input id="rv-def-sl" type="number" step="0.1" min="0.1" max="50" value="8" inputmode="decimal"><span>%</span></label>
+          <label class="rv-hd-f"><span>成本上方</span><input id="rv-def-tp" type="number" step="0.1" min="0.1" max="1000" value="15" inputmode="decimal"><span>%</span></label>
+          <button id="rv-def-save" class="btn-magnetic sm" type="button">保存默认</button>
+          <span id="rv-def-msg" class="rv-sub-note">添加持仓时止损/止盈留空即按此比例由成本价自动套用</span>
+        </div>
         <form id="rv-hold-form" class="rv-hold-form" novalidate>
           <div class="rv-hf-grid">
             <label class="mf"><span>市场</span>
@@ -336,10 +343,12 @@
               <input name="code" type="text" placeholder="如 600519 / NVDA" autocomplete="off" spellcheck="false"></label>
             <label class="mf"><span>成本价</span>
               <input name="cost" type="number" step="0.001" min="0" placeholder="选填" autocomplete="off"></label>
+            <label class="mf"><span>持仓数量（股）</span>
+              <input name="shares" type="number" step="1" min="0" placeholder="选填" autocomplete="off"></label>
             <label class="mf"><span>止损价</span>
-              <input name="stop_loss" type="number" step="0.001" min="0" placeholder="选填" autocomplete="off"></label>
+              <input name="stop_loss" type="number" step="0.001" min="0" placeholder="留空按默认" autocomplete="off"></label>
             <label class="mf"><span>止盈价</span>
-              <input name="take_profit" type="number" step="0.001" min="0" placeholder="选填" autocomplete="off"></label>
+              <input name="take_profit" type="number" step="0.001" min="0" placeholder="留空按默认" autocomplete="off"></label>
             <label class="mf rv-hf-thesis"><span>买入逻辑（一句话）</span>
               <input name="thesis" type="text" placeholder="如：年线之上缩量回踩，跌破年线 3 日不收回则止损" autocomplete="off"></label>
           </div>
@@ -349,6 +358,7 @@
           <p id="rv-hold-msg" class="auth-error" hidden></p>
         </form>
         <div id="rv-holdings" class="rv-holdings"></div>
+        <div id="rv-hold-pnl" class="rv-hold-pnl"></div>
         <textarea id="rv-note-holding" class="rv-note" data-note="holding" rows="2"
           placeholder="本步备注（可选）：买入逻辑是否还成立、哪些票需要减仓/清仓……"></textarea>
       </div>
@@ -561,7 +571,7 @@
           <div class="guide-row"><div class="guide-k">2 找主线 · 候选</div><div class="guide-v">板块（行业/概念）同时满足 <b>涨幅 ≥2% + 主力净流入 &gt;0 + 上涨家数占比 ≥60%</b> 进入主线候选，按涨幅排序取前 6；与历史快照比对标记「连续 N 日」。新浪兜底口径无资金/广度字段时改按 <b>涨幅 ≥2.5%</b> 筛选并在标签注明「缺资金/广度数据」。真主线仍需次日看持续性。</div></div>
           <div class="guide-row"><div class="guide-k">2 找主线 · 历史统计</div><div class="guide-v">按近 7/14/30/60 天的复盘快照统计每个题材作为主线候选<b>上榜的日期</b>、上榜天数、最长连续与当前连续天数、区间均涨与累计主力净流入，并按日期列出当日候选。连续 = 相邻快照日且自然日间隔 ≤4 天（长假不连算）；全空降级快照不参与统计。数据来自每个交易日的复盘快照（收盘窗口自动留档）。</div></div>
           <div class="guide-row"><div class="guide-k">3 辨情绪 · 温度</div><div class="guide-v">50 为基准：涨停 ≥80 +15 / ≥60 +10 / ≥40 +5 / &lt;20 −10；跌停 0 +5 / 6–15 −8 / &gt;15 −15；炸板率 ≤20% +8 / ≤30% +4 / ≤40% −2 / &gt;40% −10；连板高度 ≥6 +10 / ≥4 +5 / 3 +2 / ≤2 −5；昨日涨停今日均涨 ≥3% +10 / ≥1% +5 / &lt;0 −8；上涨家数占比 ≥70% +8 / ≥55% +4 / &lt;45% −4 / &lt;30% −8。总分 0–100：≥80 <b>亢奋</b>、≥65 <b>活跃</b>、≥45 <b>中性</b>、≥30 <b>低迷</b>、&lt;30 <b>冰点</b>。</div></div>
-          <div class="guide-row"><div class="guide-k">4 查持仓</div><div class="guide-v">持仓、成本、止损/止盈价、买入逻辑由你在复盘页维护；系统自动拉现价算盈亏，<b>现价 ≤ 止损 → 触发止损</b>、<b>现价 ≥ 止盈 → 触发止盈</b>，并关联自选里的年线状态与止盈/加仓信号。买入逻辑是否还成立由你判断。</div></div>
+          <div class="guide-row"><div class="guide-k">4 查持仓</div><div class="guide-v">持仓、成本、数量（股）、止损/止盈价、买入逻辑由你在复盘页维护；系统自动拉现价算盈亏，<b>现价 ≤ 止损 → 触发止损</b>、<b>现价 ≥ 止盈 → 触发止盈</b>，并关联自选里的年线状态与止盈/加仓信号。填了成本价而止损/止盈留空时，按「默认止损/止盈」比例（默认 −8% / +15%，可在持仓区保存修改）由成本价自动套用；填了数量才计算金额口径：<b>市值 = 现价 × 数量</b>、<b>今日盈亏 = (现价 − 昨收) × 数量</b>、<b>累计盈亏 = (现价 − 成本) × 数量</b>。每日盈亏统计 = 每个交易日收盘窗口与盘后 16 点刷新时自动留档（打开复盘页也会记录当天），按日倒序展示当日盈亏 / 累计盈亏 / 市值。买入逻辑是否还成立由你判断。</div></div>
           <div class="guide-row"><div class="guide-k">5 写计划</div><div class="guide-v">系统按持仓止损位、自选破位/信号、主线候选、情绪档位生成「候选观察变量」；复盘小结、明日观察变量、条件预案（如果…就…）由你填写并按交易日存档。计划是决策，系统不替你拍板。</div></div>
           <div class="guide-row"><div class="guide-k">数据来源与降级</div><div class="guide-v">指数：新浪→腾讯；涨跌家数：东财 clist→新浪全市场二分；板块：东财 clist→新浪板块；涨停/跌停/炸板池与昨日涨停表现：东财 push2ex（不可用时按全市场涨跌幅估算涨跌停家数，无连板/炸板数据）。任何一项缺失只降级对应区块并在页面顶部标注，不编造数据。每个交易日首次打开自动留档快照，A 股收盘窗口调度器也会自动留档一次；历史日期可回看（含当时写下的计划）。</div></div>
         </div>
@@ -645,6 +655,6 @@
 </div>
 
 <script src="/static/icons.js?v=4"></script>
-<script src="/static/app.js?v=7"></script>
+<script src="/static/app.js?v=8"></script>
 </body>
 </html>

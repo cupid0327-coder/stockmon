@@ -32,6 +32,21 @@ function fmtSigned(v, digits = 2) {
   return (n > 0 ? "+" : "") + n.toFixed(digits) + "%";
 }
 function chgClass(v) { return v == null || isNaN(v) || Number(v) === 0 ? "flat" : (Number(v) > 0 ? "up" : "down"); }
+function fmtMoney(v, digits = 2) {
+  if (v == null || isNaN(v)) return "--";
+  const n = Number(v);
+  const s = Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return (n > 0 ? "+" : n < 0 ? "-" : "") + "¥" + s;
+}
+function fmtMoneyPlain(v, digits = 2) {
+  if (v == null || isNaN(v)) return "--";
+  return "¥" + Number(v).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+function fmtShares(v) {
+  if (v == null || isNaN(v)) return "--";
+  const n = Number(v);
+  return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+}
 function fmtTime(ts) {
   if (!ts) return "--";
   const d = new Date(ts);
@@ -2053,6 +2068,7 @@ function rvHoldingsHTML(holdings) {
   return holdings.map(h => {
     const c = chgClass(h.change_pct);
     const pnlCls = h.pnl_pct == null ? "flat" : (h.pnl_pct > 0 ? "up" : h.pnl_pct < 0 ? "down" : "flat");
+    const tCls = chgClass(h.today_pnl);
     const w = h.watch || {};
     const sub = [
       h.thesis ? esc(h.thesis) : "",
@@ -2060,6 +2076,9 @@ function rvHoldingsHTML(holdings) {
       w.sell_signal ? `止盈信号 ${esc(w.sell_signal)}` : "",
       w.buy_signal ? `加仓信号 ${esc(w.buy_signal)}` : "",
     ].filter(Boolean).join(" · ");
+    const pnlSub = !h.shares ? `<i class="num mut">未填数量</i>`
+      : h.today_pnl == null ? `<i class="num mut">--</i>`
+      : `<i class="num ${chgClass(h.total_pnl)}">累计 ${fmtMoney(h.total_pnl)}</i>`;
     return `<div class="rv-hold" data-hid="${h.id}">
       <div class="rv-hold-main">
         <div class="rv-hold-id">
@@ -2068,6 +2087,8 @@ function rvHoldingsHTML(holdings) {
         </div>
         <div class="rv-hold-cell rv-hc-price"><small>现价</small><b class="num ${c}">${fmtPrice(h.price)}</b><i class="num ${c}">${fmtSigned(h.change_pct)}</i></div>
         <div class="rv-hold-cell rv-hc-cost"><small>成本</small><b class="num">${fmtPrice(h.cost)}</b><i class="num ${pnlCls}">${h.pnl_pct == null ? "--" : fmtSigned(h.pnl_pct)}</i></div>
+        <div class="rv-hold-cell rv-hc-qty"><small>数量 / 市值</small><b class="num">${h.shares ? fmtShares(h.shares) : "--"}</b><i class="num mut">${h.market_value == null ? "--" : fmtMoneyPlain(h.market_value)}</i></div>
+        <div class="rv-hold-cell rv-hc-pnl"><small>今日盈亏</small><b class="num ${tCls}">${fmtMoney(h.today_pnl)}</b>${pnlSub}</div>
         <div class="rv-hold-cell rv-hc-sl"><small>止损 / 止盈</small><b class="num">${fmtPrice(h.stop_loss)}</b><i class="num mut">${fmtPrice(h.take_profit)}</i></div>
         <div class="rv-hold-state">
           <span class="rv-state rv-st-${rvStateClass(h.state_cls)}">${esc(h.state)}</span>
@@ -2080,6 +2101,7 @@ function rvHoldingsHTML(holdings) {
       </div>
       <form class="rv-hold-edit" data-edit-form="${h.id}" hidden>
         <label class="mf"><span>成本价</span><input name="cost" type="number" step="0.001" min="0" value="${h.cost ?? ""}"></label>
+        <label class="mf"><span>数量（股）</span><input name="shares" type="number" step="1" min="0" value="${h.shares ?? ""}"></label>
         <label class="mf"><span>止损价</span><input name="stop_loss" type="number" step="0.001" min="0" value="${h.stop_loss ?? ""}"></label>
         <label class="mf"><span>止盈价</span><input name="take_profit" type="number" step="0.001" min="0" value="${h.take_profit ?? ""}"></label>
         <label class="mf rv-hf-thesis"><span>买入逻辑</span><input name="thesis" type="text" value="${esc(h.thesis || "")}"></label>
@@ -2088,6 +2110,53 @@ function rvHoldingsHTML(holdings) {
       </form>
     </div>`;
   }).join("");
+}
+
+function rvHoldSummaryHTML(hs) {
+  if (!hs || !hs.count) return "";
+  const today = hs.today_pnl == null ? "" : ` · 今日 <b class="num ${chgClass(hs.today_pnl)}">${fmtMoney(hs.today_pnl)}</b>`;
+  return `<span class="rv-pill rv-pill-lg rv-${hs.stopped ? "danger" : "flat"}">${hs.count} 只 · 止损 ${hs.stopped} · 止盈 ${hs.target}${today}</span>`;
+}
+
+function rvHoldPnlHTML(s4) {
+  const hs = s4.summary || {};
+  if (!hs.count) return "";
+  const hist = ((s4.pnl_history || {}).items) || [];
+  const card = (label, val, cls, sub, subCls) =>
+    `<div class="rv-hp-card"><small>${label}</small><b class="num ${cls || ""}">${val}</b><i class="num ${subCls || "mut"}">${sub || "--"}</i></div>`;
+  const cards = [
+    card("今日盈亏", fmtMoney(hs.today_pnl), chgClass(hs.today_pnl), hs.today_pnl_pct == null ? "--" : fmtSigned(hs.today_pnl_pct), chgClass(hs.today_pnl_pct)),
+    card("累计盈亏", fmtMoney(hs.total_pnl), chgClass(hs.total_pnl), hs.total_pnl_pct == null ? "--" : fmtSigned(hs.total_pnl_pct), chgClass(hs.total_pnl_pct)),
+    card("持仓市值", fmtMoneyPlain(hs.market_value), "", `成本 ${fmtMoneyPlain(hs.cost_value)}`, "mut"),
+  ].join("");
+  const hint = hs.shares_missing ? `<div class="rv-sub-note">${hs.shares_missing} 只未填持仓数量，盈亏金额与市值未计入</div>` : "";
+  const rows = hist.length
+    ? `<div class="rv-hp-row rv-hp-hth"><span>日期</span><span class="num">当日盈亏</span><span class="num">累计盈亏</span><span class="num">市值</span></div>` +
+      hist.map(r => `<div class="rv-hp-row">
+        <span class="num rv-hp-date">${esc(String(r.date).slice(5))}</span>
+        <span class="num ${chgClass(r.today_pnl)}">${fmtMoney(r.today_pnl)}</span>
+        <span class="num ${chgClass(r.total_pnl)}">${fmtMoney(r.total_pnl)}</span>
+        <span class="num mut">${fmtMoneyPlain(r.market_value)}</span>
+      </div>`).join("")
+    : `<div class="rv-empty">暂无每日盈亏记录 —— 交易日收盘后自动留档，打开复盘页也会记录当天</div>`;
+  return `<div class="rv-hp-cards">${cards}</div>${hint}
+    <div class="rv-hp-hist">
+      <div class="rv-sub-head">每日盈亏统计（近 14 天 · 按收盘价留档）</div>
+      ${rows}
+    </div>`;
+}
+
+function applyHoldDefaults(defs) {
+  const sl = defs.stop_loss_pct ?? 8, tp = defs.take_profit_pct ?? 15;
+  const slEl = $("#rv-def-sl"), tpEl = $("#rv-def-tp");
+  if (slEl) slEl.value = sl;
+  if (tpEl) tpEl.value = tp;
+  const f = $("#rv-hold-form");
+  if (f) {
+    const a = f.querySelector('[name="stop_loss"]'), b = f.querySelector('[name="take_profit"]');
+    if (a) a.placeholder = `留空按默认 -${sl}%`;
+    if (b) b.placeholder = `留空按默认 +${tp}%`;
+  }
 }
 
 function rvSuggestHTML(list) {
@@ -2393,10 +2462,10 @@ function renderReview(d) {
   $("#rv-step3-reasons").innerHTML = rvReasonsHTML(t.reasons);
 
   const hs = s4.summary || {};
-  $("#rv-hold-summary").innerHTML = hs.count
-    ? `<span class="rv-pill rv-pill-lg rv-${hs.stopped ? "danger" : "flat"}">${hs.count} 只 · 止损 ${hs.stopped} · 止盈 ${hs.target}</span>`
-    : "";
+  $("#rv-hold-summary").innerHTML = rvHoldSummaryHTML(hs);
   $("#rv-holdings").innerHTML = rvHoldingsHTML(s4.holdings || []);
+  $("#rv-hold-pnl").innerHTML = rvHoldPnlHTML(s4);
+  applyHoldDefaults(s4.defaults || {});
 
   $("#rv-suggest").innerHTML = rvSuggestHTML(s5.suggestions);
   const plan = s5.plan || {};
@@ -2509,7 +2578,8 @@ function initReview() {
     const body = {
       market: fd.get("market") || "cn_stock",
       code: String(fd.get("code") || "").trim(),
-      cost: num("cost"), stop_loss: num("stop_loss"), take_profit: num("take_profit"),
+      cost: num("cost"), shares: num("shares"),
+      stop_loss: num("stop_loss"), take_profit: num("take_profit"),
       thesis: String(fd.get("thesis") || "").trim(),
     };
     if (!body.code) { msg.textContent = "请填写代码"; msg.hidden = false; return; }
@@ -2571,7 +2641,8 @@ function initReview() {
       await api(`/api/review/holdings/${form.dataset.editForm}`, {
         method: "PATCH",
         body: {
-          cost: num("cost"), stop_loss: num("stop_loss"), take_profit: num("take_profit"),
+          cost: num("cost"), shares: num("shares"),
+          stop_loss: num("stop_loss"), take_profit: num("take_profit"),
           thesis: String(fd.get("thesis") || "").trim(), note: String(fd.get("note") || "").trim(),
         },
       });
@@ -2579,6 +2650,24 @@ function initReview() {
       await loadReview();
     } catch (err) { toast(err.message, true); }
   });
+  const defSave = $("#rv-def-save");
+  if (defSave) {
+    defSave.addEventListener("click", async () => {
+      const msg = $("#rv-def-msg");
+      const sl = Number($("#rv-def-sl").value), tp = Number($("#rv-def-tp").value);
+      if (!(sl > 0) || !(tp > 0)) { toast("默认止损/止盈比例需大于 0", true); return; }
+      defSave.disabled = true;
+      try {
+        const saved = await api("/api/review/holdings/defaults", {
+          method: "PUT", body: { stop_loss_pct: sl, take_profit_pct: tp },
+        });
+        applyHoldDefaults(saved);
+        msg.textContent = `已保存：止损 -${saved.stop_loss_pct}% / 止盈 +${saved.take_profit_pct}%`;
+        toast("已保存默认止损/止盈");
+      } catch (err) { toast(err.message, true); }
+      finally { defSave.disabled = false; }
+    });
+  }
 }
 
 /* ---------------- routing ---------------- */

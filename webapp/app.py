@@ -803,6 +803,11 @@ class ReviewHoldingPatch(BaseModel):
     note: str | None = None
 
 
+class ReviewHoldingDefaultsBody(BaseModel):
+    stop_loss_pct: float | None = None
+    take_profit_pct: float | None = None
+
+
 class ReviewPlanBody(BaseModel):
     date: str | None = None
     summary: str | None = None
@@ -876,6 +881,34 @@ def review_etf_flow_history(days: int = 30, end: str = "",
     return etf_flow_mod.flow_history(conn, days, d)
 
 
+@app.get("/api/review/holdings/defaults")
+def review_holding_defaults_get(user=Depends(current_user),
+                                conn=Depends(get_conn)):
+    """默认止损/止盈比例（相对成本价，百分比）。"""
+    return review_mod.holding_defaults(conn, user["id"])
+
+
+@app.put("/api/review/holdings/defaults")
+def review_holding_defaults_put(body: ReviewHoldingDefaultsBody,
+                                user=Depends(current_user),
+                                conn=Depends(get_conn)):
+    try:
+        return review_mod.save_holding_defaults(
+            conn, user["id"], body.stop_loss_pct, body.take_profit_pct)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/review/holdings/pnl-history")
+def review_holding_pnl_history(days: int = 30, end: str = "",
+                               user=Depends(current_user),
+                               conn=Depends(get_conn)):
+    """每日盈亏统计：按日倒序的市值 / 当日盈亏 / 累计盈亏。"""
+    days = max(1, min(365, days))
+    d = _parse_review_date(end)
+    return review_mod.pnl_history(conn, user["id"], days, d)
+
+
 @app.post("/api/review/holdings")
 def review_holding_add(body: ReviewHoldingBody, user=Depends(current_user),
                        conn=Depends(get_conn)):
@@ -891,6 +924,12 @@ def review_holding_add(body: ReviewHoldingBody, user=Depends(current_user),
     shares = _opt_positive(body.shares, "持仓数量")
     stop = _opt_positive(body.stop_loss, "止损价")
     target = _opt_positive(body.take_profit, "止盈价")
+    # 止损/止盈留空且有成本价 → 套用用户默认比例（默认 -8% / +15%）
+    if cost and (stop is None or target is None):
+        d_sl, d_tp = review_mod.default_stop_take(
+            cost, review_mod.holding_defaults(conn, user["id"]))
+        stop = stop if stop is not None else d_sl
+        target = target if target is not None else d_tp
     try:
         ident = baseline_gen.resolve(market, code)
     except baseline_gen.BaselineError as e:
@@ -928,6 +967,17 @@ def review_holding_update(holding_id: int, body: ReviewHoldingPatch,
         if k in data:
             sets.append(f"{k} = ?")
             vals.append(_opt_positive(data[k], label))
+    # 本次填了成本价、而止损/止盈原本为空且未显式传入 → 按默认比例补齐
+    if "cost" in data and data["cost"]:
+        d_sl, d_tp = review_mod.default_stop_take(
+            float(data["cost"]), review_mod.holding_defaults(conn, user["id"]))
+        if row["stop_loss"] is None and "stop_loss" not in data and d_sl is not None:
+            sets.append("stop_loss = ?")
+            vals.append(d_sl)
+        if (row["take_profit"] is None and "take_profit" not in data
+                and d_tp is not None):
+            sets.append("take_profit = ?")
+            vals.append(d_tp)
     for k in ("thesis", "note"):
         if k in data:
             sets.append(f"{k} = ?")

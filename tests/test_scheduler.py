@@ -308,3 +308,36 @@ def test_postclose_refresh_retries_when_degraded(conn, monkeypatch):
     r = s._tick_postclose(now)
     assert r["degraded"] is False
     assert s._last_review_refresh == "2026-12-18"
+
+
+def test_archive_review_archives_holdings_pnl_once(conn, monkeypatch):
+    """收盘窗口留档持仓每日盈亏：15:05 前不留，同日只留一次。"""
+    from webapp import review
+    s = Scheduler()
+    calls = []
+    monkeypatch.setattr(review, "get_auto",
+                        lambda c, d, force=False: ({"notes": []}, False))
+    monkeypatch.setattr(review, "archive_all_pnl",
+                        lambda c, d: calls.append(d) or {})
+    tz = scheduler.TZ
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 2, tzinfo=tz))
+    assert calls == []
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 6, tzinfo=tz))
+    s._archive_review(conn, datetime(2026, 12, 16, 15, 11, tzinfo=tz))
+    assert calls == [date(2026, 12, 16)]
+
+
+def test_postclose_refresh_archives_holdings_pnl(conn, monkeypatch):
+    """盘后 16 点刷新同时按最终价再留档一次持仓盈亏。"""
+    from webapp import etf_flow, review
+    s = Scheduler()
+    calls = []
+    monkeypatch.setattr(etf_flow, "get_flow", lambda c, d=None, force=False: (
+        _seed_etf_row(conn, d.isoformat()) or {"notes": []}))
+    monkeypatch.setattr(review, "get_auto",
+                        lambda c, d, force=False: ({"notes": []}, False))
+    monkeypatch.setattr(review, "archive_all_pnl",
+                        lambda c, d: calls.append(d) or {})
+    tz = scheduler.TZ
+    s._tick_postclose(datetime(2026, 12, 18, 16, 2, tzinfo=tz))
+    assert calls == [date(2026, 12, 18)]
