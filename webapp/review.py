@@ -1122,6 +1122,9 @@ def evaluate_holdings(conn, user_id, rows=None):
         price = q.get("price")
         prev_close = q.get("prev_close")
         chg = q.get("day_change_pct")
+        if prev_close is None and price and chg is not None and chg > -100:
+            # 兜底行情缺昨收：用当日涨跌幅反推，保证今日盈亏仍可计算
+            prev_close = round(price / (1 + chg / 100.0), 4)
         cost, stop, target = r["cost"], r["stop_loss"], r["take_profit"]
         shares = r["shares"]
         pnl = round((price / cost - 1) * 100, 2) if (price and cost) else None
@@ -1157,6 +1160,7 @@ def evaluate_holdings(conn, user_id, rows=None):
             "stop_loss": stop, "take_profit": target,
             "thesis": r["thesis"] or "", "note": r["note"] or "",
             "price": price, "prev_close": prev_close, "change_pct": chg,
+            "quote_date": q.get("date"),
             "volume_ratio": q.get("volume_ratio"),
             "pnl_pct": pnl,
             "market_value": market_value, "cost_value": cost_value,
@@ -1273,10 +1277,22 @@ def _pnl_detail(holdings):
 
 
 def archive_pnl(conn, user_id, d, holdings=None):
-    """留档某用户某日的持仓盈亏汇总（每个用户每天一行，覆盖写）。"""
+    """留档某用户某日的持仓盈亏汇总（每个用户每天一行，覆盖写）。
+
+    以下情况不写、返回 None（保护已有留档不被坏数据覆盖）：
+    - 行情全部缺失（断网/数据源故障），金额全是 None；
+    - A 股持仓的行情日期与留档日不一致（法定节假日拿到的是上一交易日行情）。
+    """
     if holdings is None:
         holdings = evaluate_holdings(conn, user_id)
     if not holdings:
+        return None
+    if all(h.get("price") is None for h in holdings):
+        return None
+    cn_dates = {h.get("quote_date") for h in holdings
+                if h.get("quote_date")
+                and not str(h.get("market") or "").startswith("us_")}
+    if cn_dates and _iso(d) not in cn_dates:
         return None
     s = holdings_summary(holdings)
     conn.execute(
@@ -1410,12 +1426,15 @@ def build_suggestions(auto, holdings, conn, user_id):
 # ---------------------------------------------------------------- assemble
 
 def build_review(conn, user_id, d=None, force=False):
-    d = d or review_date()
+    now = cn_now()
+    d = d or review_date(now)
     auto, cached = get_auto(conn, d, force)
     holdings = evaluate_holdings(conn, user_id)
     plan = load_plan(conn, user_id, d)
-    # 当天打开/刷新复盘即留档当日盈亏（每日盈亏统计的数据来源；历史日期只回放不留档）
-    if d == review_date() and holdings:
+    # 当天（或周末回看周五收盘）打开/刷新复盘即留档当日盈亏；交易日 15:05 前
+    # review_date 仍指向上一交易日、而行情是当日的，不能把当日盘中盈亏写到上一交易日
+    if (holdings and d == review_date(now)
+            and (now.weekday() >= 5 or d == now.date())):
         try:
             archive_pnl(conn, user_id, d, holdings)
         except Exception as e:

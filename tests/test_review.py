@@ -492,6 +492,95 @@ def test_archive_all_pnl_overwrites_same_day(conn, monkeypatch):
     assert review.pnl_history(conn, uid, 7, date(2027, 1, 20))["count"] == 0
 
 
+def _seed_holding(conn, uid, **kw):
+    vals = {"cost": 100.0, "shares": 1000.0, "stop_loss": 92.0, "take_profit": 115.0}
+    vals.update(kw)
+    conn.execute(
+        "INSERT INTO review_holdings (user_id, market, code, name, sina_code, "
+        "secid, cost, shares, stop_loss, take_profit, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (uid, "cn_stock", "600519", "贵州茅台", "sh600519", "1.600519",
+         vals["cost"], vals["shares"], vals["stop_loss"], vals["take_profit"],
+         "2026-12-18T00:00:00"))
+    conn.commit()
+
+
+def test_build_review_does_not_archive_intraday_into_previous_day(conn, monkeypatch):
+    """交易日 15:05 前打开复盘页：review_date 还是上一交易日，不能把当日盘中盈亏写进去。"""
+    uid = _make_user()
+    _seed_holding(conn, uid)
+    monkeypatch.setattr(review, "collect_auto", lambda c, d: _auto_fixture())
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes", lambda rows: ({
+        "sh600519": {"price": 110.0, "prev_close": 105.0, "day_change_pct": 4.76,
+                     "date": "2026-12-16"},
+    }, False))
+    # 周三 10:00 → review_date = 周二 12-15；预置周二留档
+    monkeypatch.setattr(review, "cn_now", lambda: datetime(2026, 12, 16, 10, 0, tzinfo=CN))
+    conn.execute(
+        "INSERT INTO review_pnl_daily (user_id, date, market_value, cost_value, "
+        "today_pnl, total_pnl, detail_json, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        (uid, "2026-12-15", 105000.0, 100000.0, 111.0, 5000.0, "[]",
+         "2026-12-15T16:00:00"))
+    conn.commit()
+    body = review.build_review(conn, uid)
+    assert body["date"] == "2026-12-15"
+    row = conn.execute("SELECT today_pnl FROM review_pnl_daily WHERE user_id=? AND date=?",
+                       (uid, "2026-12-15")).fetchone()
+    assert row["today_pnl"] == pytest.approx(111.0)     # 上一交易日留档未被盘中数据覆盖
+    assert conn.execute("SELECT COUNT(*) c FROM review_pnl_daily WHERE date=?",
+                        ("2026-12-16",)).fetchone()["c"] == 0
+    # 15:06 之后（review_date 已是当日）再打开 → 才留档当日
+    monkeypatch.setattr(review, "cn_now", lambda: datetime(2026, 12, 16, 15, 6, tzinfo=CN))
+    body = review.build_review(conn, uid, force=True)
+    assert body["date"] == "2026-12-16"
+    row = conn.execute("SELECT today_pnl FROM review_pnl_daily WHERE user_id=? AND date=?",
+                       (uid, "2026-12-16")).fetchone()
+    assert row["today_pnl"] == pytest.approx(5000.0)
+
+
+def test_archive_pnl_skips_when_quotes_missing(conn, monkeypatch):
+    """行情全部缺失时不覆盖已有留档（断网时打开页面不能把留档清成空）。"""
+    uid = _make_user()
+    _seed_holding(conn, uid)
+    conn.execute(
+        "INSERT INTO review_pnl_daily (user_id, date, market_value, cost_value, "
+        "today_pnl, total_pnl, detail_json, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        (uid, "2026-12-18", 110000.0, 100000.0, 5000.0, 10000.0, "[]",
+         "2026-12-18T16:00:00"))
+    conn.commit()
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes", lambda rows: ({}, False))
+    assert review.archive_all_pnl(conn, date(2026, 12, 18)) == {}
+    row = conn.execute("SELECT today_pnl, market_value FROM review_pnl_daily "
+                       "WHERE user_id=? AND date=?", (uid, "2026-12-18")).fetchone()
+    assert row["today_pnl"] == pytest.approx(5000.0)
+    assert row["market_value"] == pytest.approx(110000.0)
+
+
+def test_archive_pnl_skips_stale_quotes_on_holiday(conn, monkeypatch):
+    """法定节假日拿到的是上一交易日行情（行情日期≠留档日）：不写当日留档。"""
+    uid = _make_user()
+    _seed_holding(conn, uid)
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes", lambda rows: ({
+        "sh600519": {"price": 110.0, "prev_close": 105.0, "day_change_pct": 4.76,
+                     "date": "2026-12-17"},
+    }, False))
+    assert review.archive_all_pnl(conn, date(2026, 12, 18)) == {}
+    assert conn.execute("SELECT COUNT(*) c FROM review_pnl_daily WHERE date=?",
+                        ("2026-12-18",)).fetchone()["c"] == 0
+
+
+def test_evaluate_holdings_prev_close_fallback_from_change_pct(conn, monkeypatch):
+    """行情缺昨收时用当日涨跌幅反推昨收，今日盈亏仍可算。"""
+    uid = _make_user()
+    _seed_holding(conn, uid)
+    monkeypatch.setattr(review.quotes_mod, "fetch_quotes", lambda rows: ({
+        "sh600519": {"price": 110.0, "day_change_pct": 10.0},
+    }, False))
+    h = review.evaluate_holdings(conn, uid)[0]
+    assert h["prev_close"] == pytest.approx(100.0)
+    assert h["today_pnl"] == pytest.approx(10000.0)   # (110-100)*1000
+
+
 def test_review_rejects_future_plan_date(client):
     _make_user()
     _login(client)

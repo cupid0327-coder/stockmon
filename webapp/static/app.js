@@ -32,16 +32,17 @@ function fmtSigned(v, digits = 2) {
   return (n > 0 ? "+" : "") + n.toFixed(digits) + "%";
 }
 function chgClass(v) { return v == null || isNaN(v) || Number(v) === 0 ? "flat" : (Number(v) > 0 ? "up" : "down"); }
-function fmtMoney(v, digits = 2) {
+function fmtMoney(v, digits = 2, cur = "¥") {
   if (v == null || isNaN(v)) return "--";
   const n = Number(v);
   const s = Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
-  return (n > 0 ? "+" : n < 0 ? "-" : "") + "¥" + s;
+  return (n > 0 ? "+" : n < 0 ? "-" : "") + cur + s;
 }
-function fmtMoneyPlain(v, digits = 2) {
+function fmtMoneyPlain(v, digits = 2, cur = "¥") {
   if (v == null || isNaN(v)) return "--";
-  return "¥" + Number(v).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return cur + Number(v).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
+function holdCur(market) { return String(market || "").startsWith("us_") ? "$" : "¥"; }
 function fmtShares(v) {
   if (v == null || isNaN(v)) return "--";
   const n = Number(v);
@@ -2066,6 +2067,7 @@ function rvHoldingsHTML(holdings) {
     return `<div class="rv-empty">还没有持仓 —— 添加后自动拉取行情、计算盈亏并判定止损/止盈触发</div>`;
   }
   return holdings.map(h => {
+    const cur = holdCur(h.market);
     const c = chgClass(h.change_pct);
     const pnlCls = h.pnl_pct == null ? "flat" : (h.pnl_pct > 0 ? "up" : h.pnl_pct < 0 ? "down" : "flat");
     const tCls = chgClass(h.today_pnl);
@@ -2078,7 +2080,7 @@ function rvHoldingsHTML(holdings) {
     ].filter(Boolean).join(" · ");
     const pnlSub = !h.shares ? `<i class="num mut">未填数量</i>`
       : h.today_pnl == null ? `<i class="num mut">--</i>`
-      : `<i class="num ${chgClass(h.total_pnl)}">累计 ${fmtMoney(h.total_pnl)}</i>`;
+      : `<i class="num ${chgClass(h.total_pnl)}">累计 ${fmtMoney(h.total_pnl, 2, cur)}</i>`;
     return `<div class="rv-hold" data-hid="${h.id}">
       <div class="rv-hold-main">
         <div class="rv-hold-id">
@@ -2087,8 +2089,8 @@ function rvHoldingsHTML(holdings) {
         </div>
         <div class="rv-hold-cell rv-hc-price"><small>现价</small><b class="num ${c}">${fmtPrice(h.price)}</b><i class="num ${c}">${fmtSigned(h.change_pct)}</i></div>
         <div class="rv-hold-cell rv-hc-cost"><small>成本</small><b class="num">${fmtPrice(h.cost)}</b><i class="num ${pnlCls}">${h.pnl_pct == null ? "--" : fmtSigned(h.pnl_pct)}</i></div>
-        <div class="rv-hold-cell rv-hc-qty"><small>数量 / 市值</small><b class="num">${h.shares ? fmtShares(h.shares) : "--"}</b><i class="num mut">${h.market_value == null ? "--" : fmtMoneyPlain(h.market_value)}</i></div>
-        <div class="rv-hold-cell rv-hc-pnl"><small>今日盈亏</small><b class="num ${tCls}">${fmtMoney(h.today_pnl)}</b>${pnlSub}</div>
+        <div class="rv-hold-cell rv-hc-qty"><small>数量 / 市值</small><b class="num">${h.shares ? fmtShares(h.shares) : "--"}</b><i class="num mut">${h.market_value == null ? "--" : fmtMoneyPlain(h.market_value, 2, cur)}</i></div>
+        <div class="rv-hold-cell rv-hc-pnl"><small>今日盈亏</small><b class="num ${tCls}">${fmtMoney(h.today_pnl, 2, cur)}</b>${pnlSub}</div>
         <div class="rv-hold-cell rv-hc-sl"><small>止损 / 止盈</small><b class="num">${fmtPrice(h.stop_loss)}</b><i class="num mut">${fmtPrice(h.take_profit)}</i></div>
         <div class="rv-hold-state">
           <span class="rv-state rv-st-${rvStateClass(h.state_cls)}">${esc(h.state)}</span>
@@ -2129,7 +2131,10 @@ function rvHoldPnlHTML(s4) {
     card("累计盈亏", fmtMoney(hs.total_pnl), chgClass(hs.total_pnl), hs.total_pnl_pct == null ? "--" : fmtSigned(hs.total_pnl_pct), chgClass(hs.total_pnl_pct)),
     card("持仓市值", fmtMoneyPlain(hs.market_value), "", `成本 ${fmtMoneyPlain(hs.cost_value)}`, "mut"),
   ].join("");
-  const hint = hs.shares_missing ? `<div class="rv-sub-note">${hs.shares_missing} 只未填持仓数量，盈亏金额与市值未计入</div>` : "";
+  const hints = [];
+  if (hs.shares_missing) hints.push(`${hs.shares_missing} 只未填持仓数量，盈亏金额与市值未计入`);
+  if ((s4.holdings || []).some(h => holdCur(h.market) === "$")) hints.push("含美股持仓：汇总金额按原币种直接相加，未换算汇率（美股单只按 $ 显示）");
+  const hint = hints.length ? `<div class="rv-sub-note">${hints.join("；")}</div>` : "";
   const rows = hist.length
     ? `<div class="rv-hp-row rv-hp-hth"><span>日期</span><span class="num">当日盈亏</span><span class="num">累计盈亏</span><span class="num">市值</span></div>` +
       hist.map(r => `<div class="rv-hp-row">
