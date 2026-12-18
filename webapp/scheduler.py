@@ -34,6 +34,26 @@ def _load_detector():
     return MODULE_CACHE["mod"]
 
 
+def _refresh_window():
+    """盘后复盘自动刷新的时间窗 → (起始分钟数, 持续分钟数)，默认 16:00 起 30 分钟。
+
+    环境变量写错不应让服务起不来：非法值一律回退默认。
+    """
+    start = 16 * 60
+    try:
+        hh, mm = str(config.REVIEW_REFRESH_AT).strip().split(":")
+        h, m = int(hh), int(mm)
+        if 0 <= h < 24 and 0 <= m < 60:
+            start = h * 60 + m
+    except Exception:
+        pass
+    try:
+        span = int(config.REVIEW_REFRESH_SPAN_MINS)
+    except Exception:
+        span = 30
+    return start, max(1, span)
+
+
 def status_label(side, day1, below_days):
     """Human-usable status token from the detector's state-machine fields."""
     if side == "above":
@@ -51,6 +71,16 @@ class Scheduler:
         self._last_weekly = None  # date str of last Saturday baseline refresh
         self._last_review_archive = None  # date str of last full review snapshot
         self._last_etf_archive = None     # date str of last complete ETF flow archive
+        self._last_review_refresh = None  # date str of last clean post-close refresh
+
+    # ---- post-close review refresh (weekdays ~16:00, Beijing) ----
+    def _postclose_refresh_due(self, now):
+        """盘后复盘刷新窗口：周一至周五（法定节假日由数据源无当日行情兜底）。"""
+        if now.weekday() >= 5:
+            return False
+        start, span = _refresh_window()
+        mins = now.hour * 60 + now.minute
+        return start <= mins < start + span
 
     # ---- baseline refresh (Saturday morning, Beijing) ----
     def _weekly_refresh_due(self, now):
@@ -86,10 +116,10 @@ class Scheduler:
         conn.commit()
 
     # ---- one detection cycle ----
-    def tick(self, force=False):
+    def tick(self, force=False, now=None):
         """Run one cycle. force bypasses the window gate (for /api/run-once).
         Returns a small dict describing what happened."""
-        now = datetime.now(TZ)
+        now = now or datetime.now(TZ)
         today = now.strftime("%Y-%m-%d")
         # 每周基线重算必须先于窗口门判断：周六 06:00-12:00 北京落在所有
         # 交易窗口之外（window_of 返回 None），原先放在 _tick_locked 里的
@@ -97,6 +127,11 @@ class Scheduler:
         if not force and self._weekly_refresh_due(now) and self._last_weekly != today:
             with self._run_lock:
                 return self._tick_weekly(now)
+        # 盘后复盘刷新同理：16:00 已不在任何交易窗口内，必须先于窗口门判断
+        if (not force and self._postclose_refresh_due(now)
+                and self._last_review_refresh != today):
+            with self._run_lock:
+                return self._tick_postclose(now)
         win = _load_detector().window_of(now)
         if win is None and not force:
             return {"status": "skipped", "reason": "outside trading windows",
@@ -124,6 +159,54 @@ class Scheduler:
             conn.close()
         return {"status": "ok", "reason": "weekly baseline refresh",
                 "at": now.isoformat(timespec="seconds")}
+
+    def _tick_postclose(self, now):
+        """A 股盘后（默认 16:00 起 30 分钟内）强制重采当日复盘与 ETF 资金快照。
+
+        收盘窗口（15:00–15:35）采到的快照里，ETF 份额、板块资金等数据尚未
+        结算完成；16 点再刷一遍并覆盖当日快照，让历史主线统计 / ETF 历史统计
+        用上最终数据。当日无 ETF 行情（法定节假日）时不写复盘快照，避免把
+        上一交易日的数据记到今天；有降级提示不算完成，下一轮窗口继续重试。
+        """
+        from . import db as dbm, etf_flow, review as review_mod
+        d = now.date()
+        ds = d.isoformat()
+        ts = now.isoformat(timespec="seconds")
+        conn = dbm.connect()
+        try:
+            notes = []
+            try:
+                flow = etf_flow.get_flow(conn, d, force=True)
+            except Exception as e:
+                log.warning("postclose etf refresh failed: %s", e)
+                flow = {}
+                notes.append(f"ETF 资金刷新失败：{e}")
+            has_rows = conn.execute(
+                "SELECT 1 FROM etf_flow_daily WHERE date = ? LIMIT 1",
+                (ds,)).fetchone()
+            if not has_rows:
+                # 非交易日或数据源完全不可用：不写复盘快照，留给下一轮窗口重试
+                return {"status": "skipped", "reason": "no session today", "at": ts}
+            notes += list(flow.get("notes") or [])
+            try:
+                auto, _ = review_mod.get_auto(conn, d, force=True)
+                notes += list(auto.get("notes") or [])
+            except Exception as e:
+                log.warning("postclose review refresh failed: %s", e)
+                notes.append(f"复盘数据刷新失败：{e}")
+            if notes:
+                log.info("postclose refresh degraded for %s: %s", ds, notes[:3])
+            else:
+                self._last_review_refresh = ds
+                conn.execute(
+                    "INSERT INTO runs (ts, window, decision, reason) VALUES (?,?,?,?)",
+                    (ts, "postclose", "info",
+                     "盘后复盘自动刷新：已重采当日复盘与 ETF 资金快照"))
+                conn.commit()
+            return {"status": "ok", "reason": "postclose review refresh",
+                    "degraded": bool(notes), "notes": notes[:3], "at": ts}
+        finally:
+            conn.close()
 
     def _tick_locked(self, now, win, force):
         from . import db as dbm

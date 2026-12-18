@@ -203,3 +203,108 @@ def test_tick_locked_archives_review_only_on_close(monkeypatch):
     now = datetime(2026, 12, 16, 15, 6, tzinfo=tz)
     s._tick_locked(now, "close", False)
     assert archived == [now]
+
+
+def _seed_etf_row(conn, d):
+    """给某日塞一行 ETF 资金数据（模拟当日有行情）。"""
+    conn.execute(
+        "INSERT OR REPLACE INTO etf_flow_daily (date, code, name, grp, verdict, "
+        "source, ok, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        (d, "510300", "沪深300ETF", "沪深300", "中性", "tencent+1m", 1,
+         f"{d}T16:00:00"))
+    conn.commit()
+
+
+def test_postclose_refresh_due_window():
+    """盘后复盘刷新窗口：交易日 16:00 起 30 分钟内，周末不触发。"""
+    s = Scheduler()
+    tz = scheduler.TZ
+    assert s._postclose_refresh_due(datetime(2026, 12, 18, 15, 59, tzinfo=tz)) is False
+    assert s._postclose_refresh_due(datetime(2026, 12, 18, 16, 0, tzinfo=tz)) is True
+    assert s._postclose_refresh_due(datetime(2026, 12, 18, 16, 29, tzinfo=tz)) is True
+    assert s._postclose_refresh_due(datetime(2026, 12, 18, 16, 30, tzinfo=tz)) is False
+    assert s._postclose_refresh_due(datetime(2026, 12, 19, 16, 5, tzinfo=tz)) is False
+
+
+def test_tick_routes_postclose_refresh(conn, monkeypatch):
+    """16 点档 tick 走盘后刷新；同日刷新成功后不再触发；窗口外/周末不触发。"""
+    s = Scheduler()
+    calls = []
+    monkeypatch.setattr(s, "_tick_postclose",
+                        lambda now: calls.append(now) or {"status": "ok"})
+    tz = scheduler.TZ
+    s.tick(now=datetime(2026, 12, 18, 16, 2, tzinfo=tz))
+    assert len(calls) == 1
+    # 同日已完成刷新 → 不再进入
+    s._last_review_refresh = "2026-12-18"
+    s.tick(now=datetime(2026, 12, 18, 16, 7, tzinfo=tz))
+    assert len(calls) == 1
+    # 窗口外与周末都不触发（且不会落到检测器）
+    s._last_review_refresh = None
+    assert s.tick(now=datetime(2026, 12, 18, 15, 40, tzinfo=tz))["status"] == "skipped"
+    assert s.tick(now=datetime(2026, 12, 19, 16, 2, tzinfo=tz))["status"] == "skipped"
+    assert len(calls) == 1
+
+
+def test_postclose_refresh_skips_when_no_session(conn, monkeypatch):
+    """当日无 ETF 行情（节假日）：不写复盘快照，也不标记完成，留给下一轮重试。"""
+    from webapp import etf_flow, review
+    s = Scheduler()
+    seen = []
+    monkeypatch.setattr(etf_flow, "get_flow",
+                        lambda c, d=None, force=False: {"notes": []})
+    monkeypatch.setattr(review, "get_auto",
+                        lambda c, d, force=False: (seen.append(d) or {"notes": []}, False))
+    tz = scheduler.TZ
+    r = s._tick_postclose(datetime(2026, 12, 18, 16, 2, tzinfo=tz))
+    assert r["status"] == "skipped"
+    assert seen == []
+    assert s._last_review_refresh is None
+
+
+def test_postclose_refresh_forces_both_and_marks_done(conn, monkeypatch):
+    """16 点档强制重采 ETF 资金与复盘快照，成功后当日只做一次并留跑批记录。"""
+    from webapp import etf_flow, review
+    s = Scheduler()
+    tz = scheduler.TZ
+    now = datetime(2026, 12, 18, 16, 2, tzinfo=tz)
+    calls = []
+
+    def fake_flow(c, d=None, force=False):
+        calls.append(("etf", d, force))
+        _seed_etf_row(conn, d.isoformat())
+        return {"notes": []}
+
+    def fake_auto(c, d, force=False):
+        calls.append(("review", d, force))
+        return {"notes": []}, False
+
+    monkeypatch.setattr(etf_flow, "get_flow", fake_flow)
+    monkeypatch.setattr(review, "get_auto", fake_auto)
+    r = s._tick_postclose(now)
+    assert r["status"] == "ok" and r["degraded"] is False
+    assert calls == [("etf", date(2026, 12, 18), True),
+                     ("review", date(2026, 12, 18), True)]
+    assert s._last_review_refresh == "2026-12-18"
+    row = conn.execute("SELECT window, reason FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+    assert row["window"] == "postclose" and "盘后复盘自动刷新" in row["reason"]
+
+
+def test_postclose_refresh_retries_when_degraded(conn, monkeypatch):
+    """有降级提示时不算完成：下一轮窗口（5 分钟后）重试，直到干净为止。"""
+    from webapp import etf_flow, review
+    s = Scheduler()
+    tz = scheduler.TZ
+    now = datetime(2026, 12, 18, 16, 2, tzinfo=tz)
+    state = {"notes": ["板块排行部分不可用"]}
+    monkeypatch.setattr(etf_flow, "get_flow", lambda c, d=None, force=False: (
+        _seed_etf_row(conn, d.isoformat()) or {"notes": []}))
+    monkeypatch.setattr(review, "get_auto",
+                        lambda c, d, force=False: ({"notes": state["notes"]}, False))
+    r = s._tick_postclose(now)
+    assert r["degraded"] is True
+    assert s._last_review_refresh is None
+    state["notes"] = []
+    r = s._tick_postclose(now)
+    assert r["degraded"] is False
+    assert s._last_review_refresh == "2026-12-18"

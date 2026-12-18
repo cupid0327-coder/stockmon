@@ -16,6 +16,12 @@ DETECTOR_SCRIPT = Path(os.environ.get(
     "BREAKDOWN_DETECTOR", PROJECT_DIR / "a_share_breakdown.py"))
 
 POLL_INTERVAL_SECS = int(os.environ.get("STOCKMON_POLL_INTERVAL", "300"))
+
+# 盘后复盘自动刷新：A 股收盘后（默认 16:00 起 30 分钟内，北京时间）强制重采
+# 当日复盘快照与宽基 ETF 资金数据，让结算后的最终数据覆盖 15 点档的盘中快照
+REVIEW_REFRESH_AT = os.environ.get("STOCKMON_REVIEW_REFRESH_AT", "16:00")  # HH:MM
+REVIEW_REFRESH_SPAN_MINS = os.environ.get("STOCKMON_REVIEW_REFRESH_SPAN", "30")
+
 REGISTRATION_OPEN = os.environ.get("STOCKMON_REGISTRATION_OPEN", "1") == "1"
 
 # 盘中分时图前端刷新间隔（秒）；数据源分钟级，默认 60s 对齐
