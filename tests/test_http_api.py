@@ -306,3 +306,34 @@ def test_client_ip_uses_last_forwarded_hop(monkeypatch):
         client = type("C", (), {"host": "10.0.0.1"})()
 
     assert client_ip(Req()) == "203.0.113.7"
+
+
+def test_dashboard_groups_cn_etf_with_live_quotes(client, monkeypatch):
+    """ETF 在看板里单独成组（groups.cn_etf），实时行情按 sina_code 合并。"""
+    from webapp import app as app_mod, quotes
+    from webapp import baseline_gen
+    uid = _make_user("admin01")
+    conn = db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO instruments (user_id, market, code, name, sina_code, "
+            "secid, ma250, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (uid, "cn_etf", "510300", "沪深300ETF", "sh510300", "1.510300",
+             4.0, "2026-01-01T00:00:00"))
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setattr(baseline_gen, "cn_market_open", lambda: True)
+    monkeypatch.setattr(baseline_gen, "us_market_open", lambda: False)
+    monkeypatch.setattr(app_mod, "_live_short_term", lambda row: {})
+    app_mod._QUOTES_MEM.clear()
+    monkeypatch.setattr(quotes, "fetch_quotes", lambda rows: ({
+        "sh510300": {"price": 4.08, "day_change_pct": 0.5}}, False))
+    _login(client, "admin01")
+    r = client.get("/api/dashboard")
+    assert r.status_code == 200
+    g = r.json()["groups"]
+    assert "cn_stock" not in g
+    item = g["cn_etf"][0]
+    assert item["code"] == "510300" and item["price"] == 4.08
+    assert item["day_change_pct"] == 0.5

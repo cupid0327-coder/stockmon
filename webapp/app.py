@@ -4,6 +4,7 @@ Run:  uvicorn webapp.app:app --host 127.0.0.1 --port 8100   (single worker!)
 """
 import concurrent.futures
 import logging
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -35,6 +36,9 @@ async def lifespan(app: FastAPI):
     db.init_db()
     sched = get_scheduler()
     sched.start()
+    # 历史持仓补进自选（同步维护）：放后台线程，网络慢不阻塞服务启动
+    threading.Thread(target=_backfill_watchlist_from_holdings,
+                     name="stockmon-holdings-sync", daemon=True).start()
     log.info("stockmon started (poll=%ss)", config.POLL_INTERVAL_SECS)
     yield
     sched.stop()
@@ -89,6 +93,89 @@ def admin_user(user=Depends(current_user)):
 
 def auth_error(e: auth.AuthError):
     return HTTPException(400, str(e))
+
+
+def _ensure_watchlist_for_holding(conn, user_id, market, code):
+    """持仓与自选同步：确保该持仓在自选（instruments）里有一行。
+
+    返回 (added, error)：已在自选 → (False, None)；新建成功 → (True, None)；
+    基线计算失败 → (False, 原因)——持仓照常保存，自选留给下次启动补齐或手动添加。
+    """
+    row = conn.execute(
+        "SELECT id FROM instruments WHERE user_id = ? AND market = ? AND code = ?",
+        (user_id, market, code)).fetchone()
+    if row:
+        return False, None
+    try:
+        b = baseline_gen.build_instrument(market, code)
+    except baseline_gen.BaselineError as e:
+        return False, str(e)
+    except Exception as e:
+        return False, f"行情数据源请求失败：{e}"
+    if not b.get("ma250"):
+        # 没有年线的标的不进自选：检测器按 price/ma250 判定，ma250 为空会让
+        # 整轮检测报错；年线数据源恢复后再手动添加或重启补齐即可
+        return False, "年线基线暂不可用（日K数据源均失败），稍后再试"
+    return _insert_watchlist_row(conn, user_id, market, b)
+
+
+def _insert_watchlist_row(conn, user_id, market, b):
+    """把已解析/已算好基线的标的写进自选 → (added, error)。"""
+    try:
+        conn.execute(
+            "INSERT INTO instruments (user_id, market, code, name, sina_code, "
+            "secid, ma250, ma250_asof, last_price, weekly_macd, volume_waived, "
+            "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+            (user_id, market, b["code"], b["name"], b["sina_code"], b["secid"],
+             b["ma250"], b["ma250_asof"], b["last_price"], b["weekly_macd"],
+             b["volume_waived"]))
+        conn.commit()
+        return True, None
+    except Exception:
+        return False, "该标的已在自选中"
+
+
+def _backfill_watchlist_from_holdings():
+    """启动后台任务：把此前未同步进自选的历史持仓补齐（失败只记日志）。
+
+    先用持仓行里已存好的名称 / 代码映射直接入自选（零网络，保证页面立即可见），
+    再在后台尽量算一次年线基线补上；算不出来（数据源不可用）时基线留空——
+    检测器生成基线文件时会跳过没有年线的标的，不影响其它标的。
+    """
+    conn = None
+    try:
+        conn = db.connect()
+        rows = conn.execute(
+            "SELECT h.user_id, h.market, h.code, h.name, h.sina_code, h.secid "
+            "FROM review_holdings h "
+            "LEFT JOIN instruments i ON i.user_id = h.user_id "
+            "AND i.market = h.market AND i.code = h.code "
+            "WHERE i.id IS NULL").fetchall()
+        for r in rows:
+            b = {"code": r["code"], "name": r["name"], "sina_code": r["sina_code"],
+                 "secid": r["secid"], "ma250": None, "ma250_asof": None,
+                 "last_price": None, "weekly_macd": "alive",
+                 "volume_waived": 1 if r["market"] == "us_index" else 0}
+            try:
+                got = baseline_gen.build_instrument(r["market"], r["code"])
+                b.update({k: got[k] for k in ("name", "sina_code", "secid", "ma250",
+                                              "ma250_asof", "last_price",
+                                              "weekly_macd", "volume_waived")})
+            except Exception as e:
+                log.info("watchlist backfill baseline skipped %s %s: %s",
+                         r["market"], r["code"], e)
+            added, err = _insert_watchlist_row(conn, r["user_id"], r["market"], b)
+            if added:
+                log.info("watchlist backfilled from holding: %s %s",
+                         r["market"], r["code"])
+            elif err:
+                log.info("watchlist backfill skipped %s %s: %s",
+                         r["market"], r["code"], err)
+    except Exception as e:
+        log.warning("watchlist backfill failed: %s", e)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 class Credentials(BaseModel):
@@ -365,14 +452,20 @@ def admin_delete_user(user_id: int, admin=Depends(admin_user),
 
 @app.get("/api/instruments")
 def list_instruments(user=Depends(current_user), conn=Depends(get_conn)):
+    """自选列表，附带对应的持仓信息（持仓与自选按 user+market+code 同步维护）。"""
     rows = conn.execute(
         "SELECT i.id, i.market, i.code, i.name, i.ma250, i.ma250_asof, "
         "i.last_price, i.weekly_macd, i.volume_waived, i.enabled, i.created_at, "
         "s.status, s.side, s.below_days, s.price AS status_price, "
         "s.day_change_pct, s.volume_ratio, s.sell_signal, s.sell_note, "
-        "s.buy_signal, s.buy_note, s.st_macd, s.st_rsi, s.st_note, s.updated_at "
+        "s.buy_signal, s.buy_note, s.st_macd, s.st_rsi, s.st_note, s.updated_at, "
+        "h.id AS holding_id, h.cost AS h_cost, h.shares AS h_shares, "
+        "h.stop_loss AS h_stop_loss, h.take_profit AS h_take_profit, "
+        "h.thesis AS h_thesis, h.note AS h_note "
         "FROM instruments i "
         "LEFT JOIN instrument_status s ON s.instrument_id = i.id "
+        "LEFT JOIN review_holdings h ON h.user_id = i.user_id "
+        "AND h.market = i.market AND h.code = i.code "
         "WHERE i.user_id = ? ORDER BY i.market, i.code",
         (user["id"],)).fetchall()
     return {"items": [dict(r) for r in rows]}
@@ -423,12 +516,19 @@ def toggle_instrument(instrument_id: int, body: dict,
 @app.delete("/api/instruments/{instrument_id}")
 def delete_instrument(instrument_id: int, user=Depends(current_user),
                       conn=Depends(get_conn)):
+    row = conn.execute(
+        "SELECT market, code FROM instruments WHERE id=? AND user_id=?",
+        (instrument_id, user["id"])).fetchone()
+    if not row:
+        raise HTTPException(404, "标的不存在")
     cur = conn.execute("DELETE FROM instruments WHERE id=? AND user_id=?",
                        (instrument_id, user["id"]))
+    # 持仓与自选同步维护：删自选连带移除对应持仓信息（避免留下无自选的孤儿持仓）
+    hcur = conn.execute(
+        "DELETE FROM review_holdings WHERE user_id=? AND market=? AND code=?",
+        (user["id"], row["market"], row["code"]))
     conn.commit()
-    if cur.rowcount == 0:
-        raise HTTPException(404, "标的不存在")
-    return {"ok": True}
+    return {"ok": True, "removed_holding": hcur.rowcount > 0}
 
 
 # ---------- dashboard / events / runs ----------
@@ -631,6 +731,8 @@ def index_catalog(_=Depends(current_user)):
                baseline_gen.CN_INDEX_CATALOG],
         "us": [{"code": c, "name": baseline_gen.US_INDEX_MAP[c][2]}
                for c in us_canonical],
+        "etf": [{"code": c, "name": n} for c, n in
+                baseline_gen.CN_ETF_CATALOG],
     }
 
 
@@ -913,7 +1015,7 @@ def review_holding_pnl_history(days: int = 30, end: str = "",
 def review_holding_add(body: ReviewHoldingBody, user=Depends(current_user),
                        conn=Depends(get_conn)):
     market = (body.market or "cn_stock").strip()
-    if market not in ("cn_stock", "cn_index", "us_stock", "us_index"):
+    if market not in ("cn_stock", "cn_etf", "cn_index", "us_stock", "us_index"):
         raise HTTPException(400, "market 取值无效")
     code = (body.code or "").strip()
     if market.startswith("us_"):
@@ -947,9 +1049,14 @@ def review_holding_add(body: ReviewHoldingBody, user=Depends(current_user),
         conn.commit()
     except Exception:
         raise HTTPException(409, "该持仓已在列表中，可直接修改")
+    # 持仓与自选同步维护：自动把该标的加进自选（监控年线 / 信号），已有则跳过；
+    # 基线计算失败不阻塞持仓保存，自选留待下次启动补齐或手动添加
+    watch_added, watch_err = _ensure_watchlist_for_holding(
+        conn, user["id"], market, ident["code"])
     row = conn.execute("SELECT * FROM review_holdings WHERE id = ?",
                        (cur.lastrowid,)).fetchone()
-    return {"ok": True, "holding": dict(row)}
+    return {"ok": True, "holding": dict(row),
+            "watchlist_added": watch_added, "watchlist_error": watch_err}
 
 
 @app.patch("/api/review/holdings/{holding_id}")

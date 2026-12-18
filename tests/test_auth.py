@@ -77,10 +77,11 @@ def test_create_user_race_is_atomic():
         t.start()
     for t in threads:
         t.join(timeout=30)
-    assert len(results) == 2
-    assert not any(isinstance(r, sqlite3.IntegrityError) for r in results)
-    assert sum(isinstance(r, tuple) for r in results) == 1
-    assert sum(isinstance(r, auth.AuthError) for r in results) == 1
+    assert len(results) == 2, results
+    assert not any(isinstance(r, sqlite3.IntegrityError) for r in results), results
+    # 失败方必须是业务错误（AuthError），而不是 SQLite 层面的并发异常
+    assert sum(isinstance(r, tuple) for r in results) == 1, results
+    assert sum(isinstance(r, auth.AuthError) for r in results) == 1, results
     # 恰好一个 admin（首个用户判定与插入在同一事务里）
     conn = db.connect()
     try:

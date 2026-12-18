@@ -380,9 +380,10 @@ function initAuth() {
 /* ---------------- labels ---------------- */
 const MARKETS = {
   cn_stock:  { title: "A股", num: "01" },
-  cn_index:  { title: "A股指数", num: "02" },
-  us_stock:  { title: "美股", num: "03" },
-  us_index:  { title: "美股指数", num: "04" },
+  cn_etf:    { title: "ETF", num: "02" },
+  cn_index:  { title: "A股指数", num: "03" },
+  us_stock:  { title: "美股", num: "04" },
+  us_index:  { title: "美股指数", num: "05" },
 };
 const STATUS = {
   above:     { label: "年线上方", cls: "badge-above",
@@ -584,6 +585,7 @@ function renderDashboard(data) {
   const seen = seenIids || (seenIids = new Set());
   const sections = [
     { key: "cn_stock", items: groups.cn_stock || [] },
+    { key: "cn_etf", items: groups.cn_etf || [] },
     { key: "cn_index", items: groups.cn_index || [] },
     { key: "us_stock", items: groups.us_stock || [] },
     { key: "us_index", items: groups.us_index || [] },
@@ -804,6 +806,57 @@ async function loadEvents() {
 
 /* ---------------- watchlist ---------------- */
 let addMarket = "cn_stock";
+
+function wlHoldBits(i, price, market) {
+  const cur = holdCur(market || i.market);
+  const pnl = (price && i.h_cost) ? (price / i.h_cost - 1) * 100 : null;
+  const mv = (price && i.h_shares) ? price * i.h_shares : null;
+  const bits = [];
+  if (i.h_cost != null) bits.push(`成本 <b class="num">${fmtPrice(i.h_cost)}</b>`);
+  if (i.h_shares != null) bits.push(`数量 <b class="num">${fmtShares(i.h_shares)}</b>`);
+  if (i.h_stop_loss != null) bits.push(`止损 <b class="num">${fmtPrice(i.h_stop_loss)}</b>`);
+  if (i.h_take_profit != null) bits.push(`止盈 <b class="num">${fmtPrice(i.h_take_profit)}</b>`);
+  if (pnl != null) bits.push(`浮盈 <b class="num ${chgClass(pnl)}">${fmtSigned(pnl)}</b>`);
+  if (mv != null) bits.push(`市值 <b class="num">${fmtMoneyPlain(mv, 2, cur)}</b>`);
+  return bits.join(" · ") || "未填成本/数量";
+}
+
+/* 持仓触发状态（止损/止盈）在自选行里也给出提示，不必切到复盘页 */
+function wlHoldStateHTML(i, price) {
+  if (price == null) return "";
+  if (i.h_stop_loss != null && price <= i.h_stop_loss) return `<span class="wl-hold-state danger">触发止损</span>`;
+  if (i.h_take_profit != null && price >= i.h_take_profit) return `<span class="wl-hold-state ok">触发止盈</span>`;
+  return "";
+}
+
+function wlHoldHTML(i) {
+  if (i.holding_id == null) return "";
+  const price = i.status_price ?? i.last_price;
+  return `<div class="wl-hold">
+      <span class="wl-hold-tag">持仓</span>${wlHoldStateHTML(i, price)}
+      <span class="wl-hold-info">${wlHoldBits(i, price)}</span>
+      ${i.h_thesis ? `<span class="wl-hold-thesis">${esc(i.h_thesis)}</span>` : ""}
+    </div>`;
+}
+
+function wlHoldFormHTML(i) {
+  const hasH = i.holding_id != null;
+  return `<form class="wl-hold-form" data-hold-form hidden>
+      <label class="mf"><span>成本价</span><input name="cost" type="number" step="0.001" min="0" value="${i.h_cost ?? ""}" placeholder="选填" autocomplete="off"></label>
+      <label class="mf"><span>数量（股）</span><input name="shares" type="number" step="any" min="0" value="${i.h_shares ?? ""}" placeholder="选填" autocomplete="off"></label>
+      <label class="mf"><span>止损价</span><input name="stop_loss" type="number" step="0.001" min="0" value="${i.h_stop_loss ?? ""}" placeholder="留空按默认" autocomplete="off"></label>
+      <label class="mf"><span>止盈价</span><input name="take_profit" type="number" step="0.001" min="0" value="${i.h_take_profit ?? ""}" placeholder="留空按默认" autocomplete="off"></label>
+      <label class="mf wl-hf-thesis"><span>买入逻辑</span><input name="thesis" type="text" value="${esc(i.h_thesis || "")}" placeholder="如：年线之上缩量回踩" autocomplete="off"></label>
+      <label class="mf"><span>备注</span><input name="note" type="text" value="${esc(i.h_note || "")}" autocomplete="off"></label>
+      <div class="wl-hold-ops">
+        <button class="btn-magnetic sm" type="submit"><span>${hasH ? "保存持仓" : "记入持仓"}</span></button>
+        ${hasH ? `<button class="rv-mini-btn" type="button" data-wl-hold-del="${i.holding_id}">移除持仓</button>` : ""}
+        <button class="rv-mini-btn" type="button" data-wl-hold-cancel>取消</button>
+        <span class="rv-sub-note">与复盘「查持仓」同一份数据；留空止损/止盈按默认比例由成本价套用</span>
+      </div>
+    </form>`;
+}
+
 async function loadWatchlist() {
   const data = await api("/api/instruments");
   const wrap = $("#wl-list");
@@ -814,25 +867,32 @@ async function loadWatchlist() {
   }
   wrap.innerHTML = items.map(i => {
     const m = MARKETS[i.market] || { title: i.market };
-    const below = i.side === "below";
     const dist = i.last_price != null && i.ma250 ? ((i.last_price / i.ma250 - 1) * 100) : null;
+    const hasH = i.holding_id != null;
     return `
-    <div class="wl-row${i.enabled ? "" : " disabled"}" data-wid="${i.id}">
-      <div class="wl-id">
-        <span class="item-name">${esc(i.name)}</span>
-        <span class="item-code">${esc(i.code)} · ${m.title}${i.weekly_macd === "dead_cross" ? " · 周线死叉" : ""}</span>
+    <div class="wl-item${i.enabled ? "" : " disabled"}" data-wid="${i.id}" data-market="${esc(i.market)}" data-code="${esc(i.code)}" data-sina="${esc(i.sina_code || "")}"${hasH ? ` data-holding-id="${i.holding_id}" data-h-cost="${i.h_cost ?? ""}" data-h-shares="${i.h_shares ?? ""}" data-h-stop="${i.h_stop_loss ?? ""}" data-h-take="${i.h_take_profit ?? ""}"` : ""}>
+      <div class="wl-row">
+        <div class="wl-id">
+          <span class="item-name">${esc(i.name)}</span>
+          <span class="item-code">${esc(i.code)} · ${m.title}${i.weekly_macd === "dead_cross" ? " · 周线死叉" : ""}</span>
+        </div>
+        <div class="wl-ma"><small>MA250</small>${fmtPrice(i.ma250)} <span class="${dist != null && dist < 0 ? "up" : ""}">${fmtSigned(dist)}</span></div>
+        ${statusOrProvisional(i.status, i.enabled, i.last_price, i.ma250, "wl-status", i)}
+        <button class="icon-btn wl-hold-btn${hasH ? " on" : ""}" type="button" title="${hasH ? "编辑持仓" : "记入持仓"}" aria-label="${hasH ? "编辑持仓" : "记入持仓"}"><span class="ic">${iconSvg("pencil")}</span></button>
+        <button class="switch${i.enabled ? " on" : ""}" title="${i.enabled ? "停用" : "启用"}" aria-label="启停"><i></i></button>
+        <button class="del-btn" title="删除"><span class="ic">${iconSvg("trash-2")}</span></button>
       </div>
-      <div class="wl-ma"><small>MA250</small>${fmtPrice(i.ma250)} <span class="${dist != null && dist < 0 ? "up" : ""}">${fmtSigned(dist)}</span></div>
-      ${statusOrProvisional(i.status, i.enabled, i.last_price, i.ma250, "wl-status", i)}
-      <button class="switch${i.enabled ? " on" : ""}" title="${i.enabled ? "停用" : "启用"}" aria-label="启停"><i></i></button>
-      <button class="del-btn" title="删除"><span class="ic">${iconSvg("trash-2")}</span></button>
+      ${wlHoldHTML(i)}
+      ${wlHoldFormHTML(i)}
     </div>`;
   }).join("");
 
-  $$(".wl-row", wrap).forEach(row => {
-    const id = row.dataset.wid;
+  $$(".wl-item", wrap).forEach(item => {
+    const id = item.dataset.wid;
+    const row = $(".wl-row", item);
+    const form = $(".wl-hold-form", item);
     row.addEventListener("click", e => {
-      if (e.target.closest(".switch") || e.target.closest(".del-btn")) return;
+      if (e.target.closest("button")) return;
       openDetail(id);
     });
     $(".switch", row).addEventListener("click", async () => {
@@ -842,22 +902,91 @@ async function loadWatchlist() {
         loadWatchlist();
       } catch (e) { toast(e.message, true); }
     });
+    $(".wl-hold-btn", row).addEventListener("click", () => {
+      form.hidden = !form.hidden;
+      if (!form.hidden) {
+        // 首次打开时按用户默认比例把止损/止盈 placeholder 填上（与复盘页一致）
+        const slEl = form.querySelector('[name="stop_loss"]');
+        const tpEl = form.querySelector('[name="take_profit"]');
+        if (slEl && tpEl && holdDefaults && !slEl.placeholder.includes("%")) {
+          slEl.placeholder = `留空按默认 -${holdDefaults.stop_loss_pct}%`;
+          tpEl.placeholder = `留空按默认 +${holdDefaults.take_profit_pct}%`;
+        }
+        const first = form.querySelector('[name="cost"]');
+        if (first) first.focus();
+      }
+    });
+    form.querySelector("[data-wl-hold-cancel]").addEventListener("click", () => { form.hidden = true; });
+    const holdDel = form.querySelector("[data-wl-hold-del]");
+    if (holdDel) {
+      holdDel.addEventListener("click", async () => {
+        if (!holdDel.classList.contains("arm")) {
+          holdDel.classList.add("arm");
+          holdDel.textContent = "确认移除？";
+          setTimeout(() => {
+            if (holdDel.isConnected) {
+              holdDel.classList.remove("arm");
+              holdDel.textContent = "移除持仓";
+            }
+          }, 2600);
+          return;
+        }
+        try {
+          await api(`/api/review/holdings/${holdDel.dataset.wlHoldDel}`, { method: "DELETE" });
+          toast("已移除持仓（自选保留）");
+          loadWatchlist();
+          if (reviewState && currentNav === "review") loadReview().catch(() => {});
+        } catch (e) { toast(e.message, true); }
+      });
+    }
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const num = k => { const v = String(fd.get(k) || "").trim(); return v === "" ? null : Number(v); };
+      const body = {
+        cost: num("cost"), shares: num("shares"),
+        stop_loss: num("stop_loss"), take_profit: num("take_profit"),
+        thesis: String(fd.get("thesis") || "").trim(),
+        note: String(fd.get("note") || "").trim(),
+      };
+      const hid = item.dataset.holdingId;
+      try {
+        if (hid) {
+          await api(`/api/review/holdings/${hid}`, { method: "PATCH", body });
+          toast("已保存持仓");
+        } else {
+          const r = await api("/api/review/holdings", {
+            method: "POST",
+            body: { market: item.dataset.market, code: item.dataset.code, ...body },
+          });
+          toast(r.watchlist_error ? `已记入持仓（${r.watchlist_error}）` : "已记入持仓");
+        }
+        loadWatchlist();
+        // 复盘页已加载过则同步刷新，两边始终显示同一份持仓
+        if (reviewState && currentNav === "review") loadReview().catch(() => {});
+      } catch (err) { toast(err.message, true); }
+    });
     const del = $(".del-btn", row);
     del.addEventListener("click", async () => {
       if (!del.classList.contains("arm")) {
         del.classList.add("arm");
         del.innerHTML = `<span class="ic">${iconSvg("check")}</span>`;
         setTimeout(() => {
-          del.classList.remove("arm");
-          del.innerHTML = `<span class="ic">${iconSvg("trash-2")}</span>`;
+          if (del.isConnected) {
+            del.classList.remove("arm");
+            del.innerHTML = `<span class="ic">${iconSvg("trash-2")}</span>`;
+          }
         }, 2600);
         return;
       }
-      row.classList.add("removing");
+      item.classList.add("removing");
       try {
-        await api(`/api/instruments/${id}`, { method: "DELETE" });
-        setTimeout(() => { loadWatchlist(); toast("已删除"); }, 320);
-      } catch (e) { toast(e.message, true); row.classList.remove("removing"); }
+        const r = await api(`/api/instruments/${id}`, { method: "DELETE" });
+        setTimeout(() => {
+          loadWatchlist();
+          toast(r.removed_holding ? "已删除自选及持仓" : "已删除");
+        }, 320);
+      } catch (e) { toast(e.message, true); item.classList.remove("removing"); }
     });
   });
 }
@@ -909,7 +1038,7 @@ async function loadCatalog() {
 }
 async function renderChips() {
   const box = $("#index-chips");
-  if (addMarket !== "cn_index" && addMarket !== "us_index") {
+  if (!["cn_index", "us_index", "cn_etf"].includes(addMarket)) {
     box.hidden = true;
     box.innerHTML = "";
     return;
@@ -917,7 +1046,8 @@ async function renderChips() {
   box.hidden = false;
   try {
     const cat = await loadCatalog();
-    const list = addMarket === "cn_index" ? cat.cn : cat.us;
+    const list = addMarket === "cn_index" ? cat.cn
+      : addMarket === "cn_etf" ? (cat.etf || []) : cat.us;
     box.innerHTML = list.map(x =>
       `<button type="button" class="chip" data-code="${x.code}">` +
       `<span>${esc(x.name)}</span><span class="num">${x.code}</span></button>`).join("");
@@ -1030,6 +1160,24 @@ function applyQuotes() {
       chg.textContent = fmtSigned(q.day_change_pct);
       chg.className = "item-chg num " + chgClass(q.day_change_pct);
     }
+  });
+  // 自选页的持仓行：用实时价刷新现价/浮盈/市值/触发状态（改成本/数量后不等下次整页刷新）
+  $$("#wl-list .wl-item[data-holding-id]").forEach(it => {
+    const q = liveQuotes[it.dataset.sina];
+    const box = it.querySelector(".wl-hold");
+    if (!q || q.price == null || !box) return;
+    const h = {
+      h_cost: it.dataset.hCost ? Number(it.dataset.hCost) : null,
+      h_shares: it.dataset.hShares ? Number(it.dataset.hShares) : null,
+      h_stop_loss: it.dataset.hStop ? Number(it.dataset.hStop) : null,
+      h_take_profit: it.dataset.hTake ? Number(it.dataset.hTake) : null,
+    };
+    const info = box.querySelector(".wl-hold-info");
+    if (info) info.innerHTML = wlHoldBits(h, q.price, it.dataset.market);
+    const tag = box.querySelector(".wl-hold-state");
+    const st = wlHoldStateHTML(h, q.price);
+    if (tag) { if (st) tag.outerHTML = st; else tag.remove(); }
+    else if (st) box.insertAdjacentHTML("afterbegin", st);
   });
   if (dashCache) {
     const all = Object.values(dashCache.groups || {}).flat();
@@ -2076,7 +2224,10 @@ function rvHoldingsHTML(holdings) {
     const pnlCls = h.pnl_pct == null ? "flat" : (h.pnl_pct > 0 ? "up" : h.pnl_pct < 0 ? "down" : "flat");
     const tCls = chgClass(h.today_pnl);
     const w = h.watch || {};
+    const mktTag = h.market && h.market !== "cn_stock" ? ((MARKETS[h.market] || {}).title || h.market) : "";
     const sub = [
+      mktTag,
+      h.archived ? "按当日留档回放" : "",
       h.thesis ? esc(h.thesis) : "",
       w.status_label ? `自选：${esc(w.status_label)}` : "",
       w.sell_signal ? `止盈信号 ${esc(w.sell_signal)}` : "",
@@ -2570,6 +2721,16 @@ function renderReview(d) {
 
   const hs = s4.summary || {};
   $("#rv-hold-summary").innerHTML = rvHoldSummaryHTML(hs);
+  // 历史日期的持仓状态按留档回放，不代表此刻真实状态，给出提示
+  const holdNote = $("#rv-hold-date-note");
+  if (holdNote) {
+    const isH = !!(d.today && d.date && d.date < d.today);
+    const txt = !isH ? ""
+      : s4.archived === true ? `以下持仓为 ${d.date} 当日留档价回放（非实时）`
+      : s4.archived === false ? `${d.date} 无持仓盈亏留档，以下为最新行情（非当日数据）` : "";
+    holdNote.textContent = txt;
+    holdNote.hidden = !txt;
+  }
   $("#rv-holdings").innerHTML = rvHoldingsHTML(s4.holdings || []);
   pnlHistData = s4.pnl_history || { items: [] };
   $("#rv-hold-pnl").innerHTML = rvHoldPnlHTML(s4);
@@ -2704,10 +2865,12 @@ function initReview() {
     const btn = $("#rv-hold-add");
     btn.disabled = true;
     try {
-      await api("/api/review/holdings", { method: "POST", body });
+      const r = await api("/api/review/holdings", { method: "POST", body });
       e.target.reset();
       await loadReview();
-      toast("已添加持仓");
+      toast(r && r.watchlist_added ? "已添加持仓，并同步到自选"
+        : r && r.watchlist_error ? `已添加持仓（自选同步失败：${r.watchlist_error}）`
+        : "已添加持仓");
     } catch (err) {
       msg.textContent = err.message;
       msg.hidden = false;
@@ -2817,6 +2980,8 @@ function nav(name) {
   if (name === "admin" && (!me || me.role !== "admin")) return;
   if (name !== "detail") { detailSeries = null; backdropMode = backdropSeries && backdropSeries.length ? "dash" : "ambient"; }
   if (name !== "detail") prevNav = currentNav === "detail" ? prevNav : currentNav;
+  // 离开复盘页：清掉已加载标记，自选页改持仓时不再顺带刷新隐藏的复盘面板
+  if (name !== "review") reviewState = null;
   currentNav = name;
   const from = $(`.panel.is-active`);
   const to = $(`#panel-${name}`);

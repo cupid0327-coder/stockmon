@@ -73,6 +73,11 @@ def status_label(side, day1, below_days):
     return "effective" if (below_days or 0) >= 3 else f"day{below_days or 1}"
 
 
+# 检测器输出行 / 事件里的市场标签 → 归属的 instruments.market 取值。
+# ETF 走 A 股个股通道，检测器统一以 cn_stock 输出。
+_DETECTOR_MARKETS = {"cn_stock": ("cn_stock", "cn_etf")}
+
+
 class Scheduler:
     def __init__(self):
         self.stop_event = threading.Event()
@@ -405,23 +410,31 @@ class Scheduler:
     def _ingest_events(self, conn, run_id, ts, events, market):
         emitted = []
         for ev in events:
+            # ETF（cn_etf）与 A 股个股共用检测器的 stocks 通道：事件/状态按
+            # 同一组代码归属到所有同代码标的（股票 + ETF）
+            mkts = _DETECTOR_MARKETS.get(market, (market,))
             owners = conn.execute(
-                "SELECT id, user_id FROM instruments WHERE market=? AND code=?",
-                (market, str(ev.get("code", "")))).fetchall()
+                "SELECT id, user_id, market FROM instruments WHERE market IN "
+                "(" + ",".join("?" * len(mkts)) + ") AND code=?",
+                (*mkts, str(ev.get("code", "")))).fetchall()
             for inst in owners:
                 try:
-                    conn.execute(
+                    # idx_events_dedup (run_id, event_type, code, user_id) 唯一：
+                    # 同一 run 重复摄入（或同代码已有事件）时跳过，不重复发信
+                    cur = conn.execute(
                         "INSERT OR IGNORE INTO events (run_id, ts, event_type, "
                         "user_id, instrument_id, market, code, name, price, ma250, "
                         "dist_pct, day_change_pct, volume_ratio, weekly_macd, note) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (run_id, ts, ev.get("type", "unknown"), inst["user_id"],
-                         inst["id"], market, str(ev.get("code", "")),
+                         inst["id"], inst["market"], str(ev.get("code", "")),
                          ev.get("name", ""), ev.get("price"), ev.get("ma250"),
                          ev.get("dist_pct"), ev.get("day_change_pct"),
                          ev.get("volume_ratio"), ev.get("weekly_macd"),
                          (ev.get("take_profit_note") or ev.get("add_note")
                           or ev.get("short_note") or ev.get("sell_note"))))
+                    if cur.rowcount == 0:
+                        continue
                     emitted.append({
                         "user_id": inst["user_id"], "ts": ts,
                         "event_type": ev.get("type", "unknown"),
@@ -443,12 +456,15 @@ class Scheduler:
             mkt = market
             if mkt is None:
                 mkt = "us_stock" if r.get("kind") == "stock" else "us_index"
+            mkts = _DETECTOR_MARKETS.get(mkt, (mkt,))
             insts = conn.execute(
-                "SELECT id, user_id FROM instruments WHERE market=? AND code=?",
-                (mkt, str(r.get("code", "")))).fetchall()
+                "SELECT id, user_id, market FROM instruments WHERE market IN "
+                "(" + ",".join("?" * len(mkts)) + ") AND code=?",
+                (*mkts, str(r.get("code", "")))).fetchall()
             for inst in insts:
+                # 状态按标的自身市场查（cn_etf 与 cn_stock 同走 stocks 分组）
                 side, day1, below_days = self._state_lookup(
-                    state, mkt, r.get("code"), r.get("side"))
+                    state, inst["market"], r.get("code"), r.get("side"))
                 status = status_label(side, day1, below_days)
                 conn.execute(
                     "INSERT INTO instrument_status (instrument_id, side, status, "

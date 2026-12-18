@@ -399,3 +399,56 @@ def test_postclose_refresh_archives_holdings_pnl(conn, monkeypatch):
     tz = scheduler.TZ
     s._tick_postclose(datetime(2026, 12, 18, 16, 2, tzinfo=tz))
     assert calls == [date(2026, 12, 18)]
+
+
+def test_apply_rows_and_events_cover_cn_etf(conn, monkeypatch, tmp_path):
+    """ETF 走检测器 A 股个股通道：收盘行 / 事件要同时落到 cn_etf 自选，
+    状态从 stocks 分组读取。"""
+    uid = _add_user(conn)
+    # 真实的同代码组合：股票 600000 + ETF 510300（事件按 code 归属到各自标的）
+    iid_stock = _add_instrument(conn, uid, market="cn_stock", code="600000",
+                                sina="sh600000", secid="1.600000")
+    iid_etf = _add_instrument(conn, uid, market="cn_etf", code="510300",
+                              sina="sh510300", secid="1.510300")
+    state_file = tmp_path / "detector_state.json"
+    state_file.write_text(json.dumps({
+        "stocks": {
+            "600000": {"side": "below", "day1": True, "below_days": 3},
+            "510300": {"side": "below", "day1": True, "below_days": 3},
+        }
+    }), encoding="utf-8")
+    monkeypatch.setattr(scheduler.config, "DETECTOR_STATE_PATH", state_file)
+
+    conn.execute("INSERT INTO runs (ts, window, decision, reason) VALUES "
+                 "(?,?,?,?)", ("2026-12-18T15:05:00", "close", "wake", "test"))
+    run_id = conn.execute("SELECT MAX(id) FROM runs").fetchone()[0]
+    conn.commit()
+    s = Scheduler()
+    s._ingest_events(conn, run_id, "2026-12-18T15:05:00", [
+        {"type": "effective_break", "code": "600000", "name": "浦发银行",
+         "price": 10.0, "ma250": 10.5, "dist_pct": -4.76, "weekly_macd": "dead_cross"},
+        {"type": "effective_break", "code": "510300", "name": "沪深300ETF",
+         "price": 4.0, "ma250": 4.2, "dist_pct": -4.76, "weekly_macd": "dead_cross"},
+    ], "cn_stock")
+    s._apply_rows(conn, "2026-12-18T15:05:00", [
+        {"code": "600000", "side": "below", "price": 10.0, "day_change_pct": -1.2,
+         "volume_ratio": 1.8, "weekly_macd": "dead_cross", "st_macd": "golden",
+         "st_rsi": "normal"},
+        {"code": "510300", "side": "below", "price": 4.0, "day_change_pct": -1.2,
+         "volume_ratio": 1.8, "weekly_macd": "dead_cross", "st_macd": "golden",
+         "st_rsi": "normal"},
+    ], "cn_stock")
+    conn.commit()
+
+    ev_etf = conn.execute("SELECT market, instrument_id FROM events "
+                          "WHERE code='510300'").fetchall()
+    assert [(r["market"], r["instrument_id"]) for r in ev_etf] == [("cn_etf", iid_etf)]
+    ev_stock = conn.execute("SELECT market, instrument_id FROM events "
+                            "WHERE code='600000'").fetchall()
+    assert [(r["market"], r["instrument_id"]) for r in ev_stock] == [("cn_stock", iid_stock)]
+    for iid, px in ((iid_stock, 10.0), (iid_etf, 4.0)):
+        st = conn.execute("SELECT status, below_days, price, volume_ratio "
+                          "FROM instrument_status WHERE instrument_id=?",
+                          (iid,)).fetchone()
+        assert st and st["status"] == "effective" and st["below_days"] == 3
+        assert st["price"] == px and st["volume_ratio"] == 1.8

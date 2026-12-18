@@ -31,6 +31,11 @@ def _schema():
     assert str(config.DATA_DIR).startswith(tempfile.gettempdir())
     db.init_db()
     yield
+    # 关闭常驻连接，临时库文件可被回收（进程内其他测试若再连会按需重建）
+    try:
+        db.close_anchor()
+    except Exception:
+        pass
 
 
 @pytest.fixture(autouse=True)

@@ -5,7 +5,7 @@ from datetime import date, datetime
 import pytest
 from fastapi.testclient import TestClient
 
-from webapp import auth, baseline_gen, db, quotes as quotes_mod, review
+from webapp import app as app_mod, auth, baseline_gen, db, quotes as quotes_mod, review
 
 CN = review.CN_TZ
 
@@ -768,6 +768,162 @@ def test_review_rejects_future_plan_date(client):
     _login(client)
     r = client.put("/api/review/plan", json={"date": "2099-01-01", "summary": "x"})
     assert r.status_code == 400
+
+
+# ---------------------------------------------------------------- etf + watchlist sync
+
+def test_resolve_cn_etf_supports_sh_and_sz(monkeypatch):
+    """ETF：沪市 5xxxxx / 深市 15xxxx、16xxxx，名称需含 ETF；其它代码拒绝。"""
+    monkeypatch.setattr(baseline_gen, "_cn_quote_meta",
+                        lambda secid: {"name": "沪深300ETF华泰柏瑞" if secid == "1.510300"
+                                       else "创业板ETF易方达" if secid == "0.159915"
+                                       else "白酒LOF" if secid == "0.161725"
+                                       else "贵州茅台", "price": 4.0})
+    r = baseline_gen.resolve("cn_etf", "510300")
+    assert r["sina_code"] == "sh510300" and r["secid"] == "1.510300"
+    assert r["name"] == "沪深300ETF华泰柏瑞" and r["volume_waived"] == 0
+    r = baseline_gen.resolve("cn_etf", "159915")
+    assert r["sina_code"] == "sz159915" and r["secid"] == "0.159915"
+    r = baseline_gen.resolve("cn_etf", "161725")
+    assert r["secid"] == "0.161725"
+    with pytest.raises(baseline_gen.BaselineError):
+        baseline_gen.resolve("cn_etf", "600519")        # 股票代码不是 ETF
+    with pytest.raises(baseline_gen.BaselineError):
+        baseline_gen.resolve("cn_etf", "51030")         # 位数不对
+    with pytest.raises(baseline_gen.BaselineError):
+        baseline_gen.resolve("cn_etf", "300001")        # 非 ETF 号段
+
+
+def test_baseline_files_include_etf_and_skip_missing_ma250(conn, tmp_path):
+    """ETF 进 A 股个股基线通道；没有年线的标的不导出（检测器按 price/ma250 判定）。"""
+    uid = _make_user()
+    conn.execute(
+        "INSERT INTO instruments (user_id, market, code, name, sina_code, secid, "
+        "ma250, ma250_asof, last_price, weekly_macd, volume_waived, enabled, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+        (uid, "cn_etf", "510300", "沪深300ETF", "sh510300", "1.510300",
+         4.0, "2026-12-18", 4.1, "dead_cross", 0, 1))
+    conn.execute(
+        "INSERT INTO instruments (user_id, market, code, name, sina_code, secid, "
+        "ma250, ma250_asof, last_price, weekly_macd, volume_waived, enabled, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+        (uid, "cn_stock", "600000", "浦发银行", "sh600000", "1.600000",
+         None, None, None, "alive", 0, 1))
+    conn.commit()
+    counts = baseline_gen.generate_baseline_files(conn, baseline_dir=tmp_path)
+    assert counts["cn_stock"] == 1
+    data = json.loads((tmp_path / "hook_baseline.json").read_text(encoding="utf-8"))
+    assert [s["code"] for s in data["stocks"]] == ["510300"]
+    s = data["stocks"][0]
+    assert s["sina"] == "sh510300" and s["ma250"] == 4.0 and s["weekly_macd"] == "dead_cross"
+
+
+def test_holding_add_etf_creates_watchlist_and_edits_sync(client, monkeypatch):
+    """持仓可加 ETF；添加持仓自动同步进自选（已有则跳过）；自选页内联维护同一份持仓；
+    删除自选连带移除持仓；没有年线基线时不进自选。"""
+    _make_user()
+    _login(client)
+    _patch_holdings_env(monkeypatch, {"sh510300": {"price": 4.2, "prev_close": 4.1,
+                                                   "day_change_pct": 2.44}})
+
+    def fake_resolve(market, code):
+        if market == "cn_etf" and code == "510300":
+            return {"code": "510300", "name": "沪深300ETF", "sina_code": "sh510300",
+                    "secid": "1.510300", "volume_waived": 0}
+        raise baseline_gen.BaselineError("未找到该代码")
+
+    monkeypatch.setattr(baseline_gen, "resolve", fake_resolve)
+    monkeypatch.setattr(baseline_gen, "build_instrument", lambda m, c: {
+        **fake_resolve(m, c), "ma250": 4.0, "ma250_asof": "2026-12-18",
+        "last_price": 4.1, "weekly_macd": "dead_cross", "bars": 321})
+
+    r = client.post("/api/review/holdings", json={
+        "market": "cn_etf", "code": "510300", "cost": 4.0, "shares": 10000})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["watchlist_added"] is True and body["watchlist_error"] is None
+    hid = body["holding"]["id"]
+    assert body["holding"]["name"] == "沪深300ETF"
+    assert body["holding"]["stop_loss"] == pytest.approx(3.68)
+    assert body["holding"]["take_profit"] == pytest.approx(4.6)
+
+    items = client.get("/api/instruments").json()["items"]
+    it = next(i for i in items if i["market"] == "cn_etf" and i["code"] == "510300")
+    assert it["holding_id"] == hid and it["h_cost"] == 4.0 and it["h_shares"] == 10000
+    assert it["ma250"] == 4.0 and it["weekly_macd"] == "dead_cross"
+
+    # 自选页内联改持仓（同一份数据，复盘页立即可见）
+    r = client.patch(f"/api/review/holdings/{hid}", json={"cost": 4.1, "shares": 5000})
+    assert r.status_code == 200
+    it = next(i for i in client.get("/api/instruments").json()["items"]
+              if i["code"] == "510300")
+    assert it["h_cost"] == 4.1 and it["h_shares"] == 5000
+    body = client.get("/api/review").json()
+    h = body["step4"]["holdings"][0]
+    assert h["market"] == "cn_etf" and h["market_value"] == pytest.approx(21000.0)
+    assert h["today_pnl"] == pytest.approx(500.0)     # (4.2-4.1)*5000
+
+    # 再次手动加回同一标的到自选 → 不再重复（已有自选），持仓仍唯一
+    assert client.post("/api/review/holdings", json={
+        "market": "cn_etf", "code": "510300"}).status_code == 409
+
+    # 删除自选 → 连带移除对应持仓
+    r = client.delete(f"/api/instruments/{it['id']}")
+    assert r.json()["removed_holding"] is True
+    assert client.get("/api/review").json()["step4"]["holdings"] == []
+
+
+def test_holding_add_watchlist_failure_does_not_block_holding(client, monkeypatch):
+    """自选同步失败（基线数据源不可用）不阻塞持仓保存，并如实回报原因。"""
+    _make_user()
+    _login(client)
+    _patch_holdings_env(monkeypatch, {})
+    monkeypatch.setattr(baseline_gen, "resolve", lambda m, c: {
+        "code": c, "name": "测试股", "sina_code": "sh" + c,
+        "secid": "1." + c, "volume_waived": 0})
+
+    def boom(m, c):
+        raise RuntimeError("upstream timeout")
+
+    monkeypatch.setattr(baseline_gen, "build_instrument", boom)
+    r = client.post("/api/review/holdings", json={"code": "600519", "cost": 100})
+    assert r.status_code == 200, r.text
+    assert r.json()["watchlist_added"] is False
+    assert "行情数据源请求失败" in r.json()["watchlist_error"]
+    assert client.get("/api/instruments").json()["items"] == []
+    assert len(client.get("/api/review").json()["step4"]["holdings"]) == 1
+
+    # 基线没有年线 → 不进自选（避免把无年线标的喂给检测器）
+    monkeypatch.setattr(baseline_gen, "build_instrument", lambda m, c: {
+        "code": c, "name": "测试股", "sina_code": "sh" + c, "secid": "1." + c,
+        "ma250": None, "ma250_asof": None, "last_price": None,
+        "weekly_macd": "alive", "volume_waived": 0, "bars": 0})
+    r = client.post("/api/review/holdings", json={"code": "600000"})
+    assert r.status_code == 200
+    assert r.json()["watchlist_added"] is False
+    assert "年线" in r.json()["watchlist_error"]
+
+
+def test_backfill_watchlist_from_holdings(conn, monkeypatch):
+    """启动补齐：历史持仓自动进自选（零网络优先用持仓行信息），已有自选的跳过。"""
+    uid = _make_user()
+    _seed_holding(conn, uid)
+    monkeypatch.setattr(baseline_gen, "build_instrument",
+                        lambda m, c: {"code": c, "name": "贵州茅台", "sina_code": "sh" + c,
+                                      "secid": "1." + c, "ma250": 1500.0,
+                                      "ma250_asof": "2026-12-18", "last_price": 1510.0,
+                                      "weekly_macd": "alive", "volume_waived": 0,
+                                      "bars": 321})
+    app_mod._backfill_watchlist_from_holdings()
+    rows = conn.execute("SELECT market, code, ma250 FROM instruments WHERE user_id=?",
+                        (uid,)).fetchall()
+    assert [(r["market"], r["code"], r["ma250"]) for r in rows] == [
+        ("cn_stock", "600519", 1500.0)]
+    # 再跑一次不重复
+    app_mod._backfill_watchlist_from_holdings()
+    n = conn.execute("SELECT COUNT(*) FROM instruments WHERE user_id=?",
+                     (uid,)).fetchone()[0]
+    assert n == 1
 
 
 # ---------------------------------------------------------------- sina fallbacks

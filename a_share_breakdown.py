@@ -680,7 +680,7 @@ def us_main(args, now, win, emit, no_write):
         us_baseline = json.load(open(US_BASELINE_PATH, encoding="utf-8"))
     except Exception as e:
         return emit("silent", f"us baseline load failed: {e}")
-    items = us_baseline.get("items") or []
+    items = [s for s in (us_baseline.get("items") or []) if s.get("ma250")]
     state = {}
     if os.path.exists(args.state):
         try:
@@ -858,7 +858,7 @@ def main():
         return us_main(args, now, win, emit, no_write)
 
     baseline = json.load(open(BASELINE_PATH, encoding="utf-8"))
-    stocks = baseline["stocks"]
+    stocks = [s for s in baseline["stocks"] if s.get("ma250")]
     by_code = {s["code"]: s for s in stocks}
 
     state = {}
@@ -914,7 +914,7 @@ def main():
     indices, index_baseline_date = [], None
     try:
         idx_base = json.load(open(INDEX_BASELINE_PATH, encoding="utf-8"))
-        indices = idx_base.get("indices") or []
+        indices = [s for s in (idx_base.get("indices") or []) if s.get("ma250")]
         index_baseline_date = idx_base.get("baseline_date")
     except Exception:
         indices = []

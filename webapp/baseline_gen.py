@@ -392,7 +392,7 @@ def tencent_daily(symbol, bars=320):
 
 def tencent_symbol_for(market, code, secid, sina_code):
     """该标的在腾讯源的日K代码；None = 腾讯不覆盖（NYSE/美股大盘指数等）。"""
-    if market in ("cn_stock", "cn_index"):
+    if market in ("cn_stock", "cn_index", "cn_etf"):
         return sina_code
     if market == "us_stock":
         mkt = (secid or "").split(".")[0]
@@ -570,6 +570,22 @@ CN_INDEX_CATALOG = [
 CN_INDEX_MAP = {code: (sina, secid, name)
                 for code, sina, secid, name in CN_INDEX_CATALOG}
 
+# 常见宽基 / 主题 ETF 快捷目录（添加自选或持仓时点选；实际名称以东财解析为准）
+CN_ETF_CATALOG = [
+    ("510300", "沪深300ETF"),
+    ("510050", "上证50ETF"),
+    ("510500", "中证500ETF"),
+    ("512100", "中证1000ETF"),
+    ("159915", "创业板ETF"),
+    ("588000", "科创50ETF"),
+    ("510880", "红利ETF"),
+    ("512880", "证券ETF"),
+    ("512480", "半导体ETF"),
+    ("518880", "黄金ETF"),
+    ("513100", "纳指ETF"),
+    ("513050", "中概互联网ETF"),
+]
+
 US_INDEX_MAP = {
     "DJI":  ("gb_$dji", "100.DJIA", "道琼斯工业指数", False, None),
     "DJIA": ("gb_$dji", "100.DJIA", "道琼斯工业指数", False, None),
@@ -594,6 +610,29 @@ def _resolve_cn_stock(code):
     q = _cn_quote_meta(secid)
     if not q or not q["name"]:
         raise BaselineError(f"未在东方财富找到该代码：{code}")
+    return {"code": code, "name": q["name"], "sina_code": sina, "secid": secid,
+            "volume_waived": 0}
+
+
+def _resolve_cn_etf(code):
+    """A股 ETF / 场内基金：沪市 5xxxxx、深市 15xxxx/16xxxx/18xxxx。
+    用行情名称校验必须含 ETF/LOF/基金，避免把股票代码误填到基金市场。"""
+    if not re.match(r"^\d{6}$", code):
+        raise BaselineError("ETF 代码应为 6 位数字，如 510300 / 159915")
+    if code.startswith("5"):
+        sina, secid = "sh" + code, "1." + code
+    elif code.startswith(("15", "16", "18")):
+        # 深市 15xxxx 为 ETF；16/18 为 LOF 等场内基金（同样按基金口径报价，
+        # 需名称含 ETF/LOF/基金 才放行）
+        sina, secid = "sz" + code, "0." + code
+    else:
+        raise BaselineError("暂不支持该代码：场内基金仅支持 5xxxxx（沪市）/ 15xxxx、16xxxx、18xxxx（深市）")
+    q = _cn_quote_meta(secid)
+    if not q or not q["name"]:
+        raise BaselineError(f"未在东方财富找到该 ETF 代码：{code}")
+    nm = str(q["name"]).upper()
+    if not any(k in nm for k in ("ETF", "LOF", "基金")):
+        raise BaselineError(f"{code}（{q['name']}）不是 ETF/场内基金，请改用对应的市场类型")
     return {"code": code, "name": q["name"], "sina_code": sina, "secid": secid,
             "volume_waived": 0}
 
@@ -643,6 +682,8 @@ def resolve(market, code):
     code = (code or "").strip()
     if market == "cn_stock":
         return _resolve_cn_stock(code)
+    if market == "cn_etf":
+        return _resolve_cn_etf(code)
     if market == "cn_index":
         return _resolve_cn_index(code)
     if market == "us_stock":
@@ -1137,8 +1178,13 @@ def generate_baseline_files(conn, baseline_dir=None, asof=None):
 
     stocks, indices, us = [], [], []
     for r in rows:
+        if not r["ma250"]:
+            # 年线基线缺失（补进自选时数据源不可用）：检测器按 price/ma250
+            # 判定，缺年线会让整轮检测报错；跳过该标的，等基线补齐后纳入
+            continue
         side = r["status_side"] or _initial_side(r)
-        if r["market"] == "cn_stock":
+        if r["market"] in ("cn_stock", "cn_etf"):
+            # ETF 走 A 股个股通道：年线 / 量比 / 周线 MACD 判定与个股一致
             d = _row_to_cn_stock(r)
         elif r["market"] == "cn_index":
             d = _row_to_cn_index(r)
