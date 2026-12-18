@@ -34,19 +34,29 @@ def _load_detector():
     return MODULE_CACHE["mod"]
 
 
-def _refresh_window():
-    """盘后复盘自动刷新的时间窗 → (起始分钟数, 持续分钟数)，默认 16:00 起 30 分钟。
-
-    环境变量写错不应让服务起不来：非法值一律回退默认。
-    """
-    start = 16 * 60
+def _parse_hhmm(raw, default_mins):
+    """解析 "HH:MM" → 当日分钟数；非法值回退默认。"""
     try:
-        hh, mm = str(config.REVIEW_REFRESH_AT).strip().split(":")
+        hh, mm = str(raw).strip().split(":")
         h, m = int(hh), int(mm)
         if 0 <= h < 24 and 0 <= m < 60:
-            start = h * 60 + m
+            return h * 60 + m
     except Exception:
         pass
+    return default_mins
+
+
+def _refresh_window(kind="postclose"):
+    """复盘自动刷新的时间窗 → (起始分钟数, 持续分钟数)。
+
+    kind="postclose" 用 REVIEW_REFRESH_AT（默认 16:00 起 30 分钟），
+    kind="midday" 用 REVIEW_MIDDAY_AT（默认 12:00 起同样时长）。
+    环境变量写错不应让服务起不来：非法值一律回退默认。
+    """
+    if kind == "midday":
+        start = _parse_hhmm(config.REVIEW_MIDDAY_AT, 12 * 60)
+    else:
+        start = _parse_hhmm(config.REVIEW_REFRESH_AT, 16 * 60)
     try:
         span = int(config.REVIEW_REFRESH_SPAN_MINS)
     except Exception:
@@ -72,14 +82,26 @@ class Scheduler:
         self._last_review_archive = None  # date str of last full review snapshot
         self._last_etf_archive = None     # date str of last complete ETF flow archive
         self._last_review_refresh = None  # date str of last clean post-close refresh
+        self._last_midday_refresh = None  # date str of last clean midday refresh
         self._last_pnl_archive = None     # date str of last holdings pnl archive
+
+    # ---- midday review refresh (trading days ~12:00, Beijing) ----
+    def _midday_refresh_due(self, now):
+        """午间自动刷新窗口：仅 A 股交易日（周末与法定休市日不触发）。"""
+        from . import review as review_mod
+        if now.weekday() >= 5 or not review_mod.is_trading_day(now.date()):
+            return False
+        start, span = _refresh_window("midday")
+        mins = now.hour * 60 + now.minute
+        return start <= mins < start + span
 
     # ---- post-close review refresh (weekdays ~16:00, Beijing) ----
     def _postclose_refresh_due(self, now):
-        """盘后复盘刷新窗口：周一至周五（法定节假日由数据源无当日行情兜底）。"""
-        if now.weekday() >= 5:
+        """盘后复盘刷新窗口：A 股交易日 16:00 起（周末与休市日不触发）。"""
+        from . import review as review_mod
+        if now.weekday() >= 5 or not review_mod.is_trading_day(now.date()):
             return False
-        start, span = _refresh_window()
+        start, span = _refresh_window("postclose")
         mins = now.hour * 60 + now.minute
         return start <= mins < start + span
 
@@ -128,6 +150,11 @@ class Scheduler:
         if not force and self._weekly_refresh_due(now) and self._last_weekly != today:
             with self._run_lock:
                 return self._tick_weekly(now)
+        # 午间刷新同理：12:00 落在午休（不在交易窗口内），必须先于窗口门判断
+        if (not force and self._midday_refresh_due(now)
+                and self._last_midday_refresh != today):
+            with self._run_lock:
+                return self._tick_midday(now)
         # 盘后复盘刷新同理：16:00 已不在任何交易窗口内，必须先于窗口门判断
         if (not force and self._postclose_refresh_due(now)
                 and self._last_review_refresh != today):
@@ -162,14 +189,25 @@ class Scheduler:
                 "at": now.isoformat(timespec="seconds")}
 
     def _tick_postclose(self, now):
-        """A 股盘后（默认 16:00 起 30 分钟内）强制重采当日复盘与 ETF 资金快照。
+        """A 股盘后（默认 16:00 起 30 分钟内）强制重采当日复盘与 ETF 资金快照。"""
+        return self._tick_refresh(now, "postclose")
 
-        收盘窗口（15:00–15:35）采到的快照里，ETF 份额、板块资金等数据尚未
-        结算完成；16 点再刷一遍并覆盖当日快照，让历史主线统计 / ETF 历史统计
-        用上最终数据。当日无 ETF 行情（法定节假日）时不写复盘快照，避免把
-        上一交易日的数据记到今天；有降级提示不算完成，下一轮窗口继续重试。
+    def _tick_midday(self, now):
+        """A 股午间（默认 12:00 起 30 分钟内）重采一次当日盘中数据。"""
+        return self._tick_refresh(now, "midday")
+
+    def _tick_refresh(self, now, kind="postclose"):
+        """强制重采当日复盘快照与 ETF 资金数据（盘后 16:00 / 午间 12:00 共用）。
+
+        盘后档：收盘窗口（15:00–15:35）采到的快照里，ETF 份额、板块资金等数据
+        尚未结算完成；16 点再刷一遍并覆盖当日快照，让历史主线统计 / ETF 历史
+        统计用上最终数据。午间档：午休时重采上午盘中口径的数据，方便午后查看。
+        当日无 ETF 行情（法定节假日）时不写复盘快照，避免把上一交易日的数据记到
+        今天；有降级提示不算完成，下一轮窗口继续重试。
         """
         from . import db as dbm, etf_flow, review as review_mod
+        label = "午间自动刷新" if kind == "midday" else "盘后复盘自动刷新"
+        attr = "_last_midday_refresh" if kind == "midday" else "_last_review_refresh"
         d = now.date()
         ds = d.isoformat()
         ts = now.isoformat(timespec="seconds")
@@ -179,7 +217,7 @@ class Scheduler:
             try:
                 flow = etf_flow.get_flow(conn, d, force=True)
             except Exception as e:
-                log.warning("postclose etf refresh failed: %s", e)
+                log.warning("%s etf refresh failed: %s", kind, e)
                 flow = {}
                 notes.append(f"ETF 资金刷新失败：{e}")
             has_rows = conn.execute(
@@ -193,24 +231,24 @@ class Scheduler:
                 auto, _ = review_mod.get_auto(conn, d, force=True)
                 notes += list(auto.get("notes") or [])
             except Exception as e:
-                log.warning("postclose review refresh failed: %s", e)
+                log.warning("%s review refresh failed: %s", kind, e)
                 notes.append(f"复盘数据刷新失败：{e}")
-            # 持仓每日盈亏：盘后按最终价再留档一次（覆盖 15 点档）
+            # 持仓每日盈亏：按最新价再留档一次（午间为盘中口径，盘后为最终价）
             try:
                 review_mod.archive_all_pnl(conn, d)
             except Exception as e:
-                log.warning("postclose pnl archive failed: %s", e)
+                log.warning("%s pnl archive failed: %s", kind, e)
                 notes.append(f"持仓盈亏留档失败：{e}")
             if notes:
-                log.info("postclose refresh degraded for %s: %s", ds, notes[:3])
+                log.info("%s refresh degraded for %s: %s", kind, ds, notes[:3])
             else:
-                self._last_review_refresh = ds
+                setattr(self, attr, ds)
                 conn.execute(
                     "INSERT INTO runs (ts, window, decision, reason) VALUES (?,?,?,?)",
-                    (ts, "postclose", "info",
-                     "盘后复盘自动刷新：已重采当日复盘与 ETF 资金快照"))
+                    (ts, kind, "info",
+                     f"{label}：已重采当日复盘与 ETF 资金快照"))
                 conn.commit()
-            return {"status": "ok", "reason": "postclose review refresh",
+            return {"status": "ok", "reason": f"{kind} review refresh",
                     "degraded": bool(notes), "notes": notes[:3], "at": ts}
         finally:
             conn.close()

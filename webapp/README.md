@@ -59,12 +59,18 @@ SMH ETF（东财 `105.SMH`）并把 MA250 按实时比值重标定到 SOX 指数
 - 每周六 06:00–12:00（北京）自动重算全部标的基线
 - A 股收盘窗口（15:05 起）自动留档当日复盘快照与宽基 ETF 资金数据（历史主线统计 /
   复盘回看 / 疑似国家队买卖的数据来源；失败只记日志，不影响检测）
-- 同一窗口与盘后 16 点刷新时，为所有有持仓的用户留档当日持仓盈亏
-  （`review_pnl_daily`：市值 / 当日盈亏 / 累计盈亏 / 逐只明细，按用户+日期覆盖写）
+- 同一窗口、午间刷新与盘后 16 点刷新时，为所有有持仓的用户留档当日持仓盈亏
+  （`review_pnl_daily`：市值 / 当日盈亏 / 累计盈亏 / 逐只明细，按用户+日期覆盖写；
+  多用户持仓合并成一次批量行情请求）
+- A 股交易日午间 12:00 起 30 分钟内（`STOCKMON_REVIEW_MIDDAY_AT` 可调）强制重采
+  一次当日复盘与 ETF 资金快照（上午盘中口径），成功后当日只做一次并在 runs 表记
+  一条 `midday` 信息；有降级则每轮（5 分钟）重试
 - A 股盘后 16:00 起 30 分钟内（`STOCKMON_REVIEW_REFRESH_AT` / `_SPAN` 可调）强制
   重采当日复盘与 ETF 资金快照，用结算后的最终数据覆盖 15 点档；当日无 ETF 行情
   （法定节假日）不写复盘快照；有降级提示则每轮（5 分钟）重试直到干净或窗口结束；
   成功后当日只做一次，并在 runs 表记一条 `postclose` 信息
+- 交易日历（2025–2027 年 A 股法定休市日）用于复盘默认显示日与调度窗口：交易日
+  09:30 起显示当天，开盘前/周末/休市日显示上一交易日盘后；午间/盘后刷新只在交易日触发
 - 双源价格偏差 ≥0.5% 或量比缺失时不下结论（检测器内置）
 
 ## Oracle Cloud 部署（Ubuntu）
@@ -124,7 +130,8 @@ sudo certbot --nginx -d 你的域名
 | `STOCKMON_DATA_DIR` | `webapp/data` | SQLite / 基线 / 检测器状态目录 |
 | `STOCKMON_POLL_INTERVAL` | `300` | 调度间隔（秒） |
 | `STOCKMON_REVIEW_REFRESH_AT` | `16:00` | 盘后复盘自动刷新起始时刻（北京时间 HH:MM） |
-| `STOCKMON_REVIEW_REFRESH_SPAN` | `30` | 盘后复盘自动刷新窗口（分钟） |
+| `STOCKMON_REVIEW_MIDDAY_AT` | `12:00` | 午间自动刷新起始时刻（交易日，北京时间 HH:MM） |
+| `STOCKMON_REVIEW_REFRESH_SPAN` | `30` | 复盘自动刷新窗口（分钟，午间/盘后共用） |
 | `STOCKMON_REGISTRATION_OPEN` | `1` | 设为 `0` 关闭注册 |
 | `STOCKMON_INTRADAY_REFRESH` | `60` | 盘中分时图前端刷新间隔（秒） |
 | `STOCKMON_SMTP_HOST` / `_PORT` / `_USER` / `_PASS` / `_MAIL_FROM` / `_TLS` | 空 / 465 / - / - / 同USER / ssl | 邮件通知；HOST 留空则关闭 |

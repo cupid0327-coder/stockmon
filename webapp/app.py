@@ -967,17 +967,34 @@ def review_holding_update(holding_id: int, body: ReviewHoldingPatch,
         if k in data:
             sets.append(f"{k} = ?")
             vals.append(_opt_positive(data[k], label))
-    # 本次填了成本价、而止损/止盈原本为空且未显式传入 → 按默认比例补齐
+    # 本次填了成本价：止损/止盈按「默认比例」处理
+    # 1) 原先没有成本价（补填）且止损/止盈为空、本次未显式传入 → 按默认比例补齐；
+    # 2) 原本正好等于旧成本的默认值（自动生成的）且本次未显式传入 → 跟随新成本重算，
+    #    手工改过或显式清空的止损/止盈保持不动。
     if "cost" in data and data["cost"]:
-        d_sl, d_tp = review_mod.default_stop_take(
-            float(data["cost"]), review_mod.holding_defaults(conn, user["id"]))
-        if row["stop_loss"] is None and "stop_loss" not in data and d_sl is not None:
-            sets.append("stop_loss = ?")
-            vals.append(d_sl)
-        if (row["take_profit"] is None and "take_profit" not in data
-                and d_tp is not None):
-            sets.append("take_profit = ?")
-            vals.append(d_tp)
+        new_cost = float(data["cost"])
+        defaults = review_mod.holding_defaults(conn, user["id"])
+        d_sl, d_tp = review_mod.default_stop_take(new_cost, defaults)
+        old_cost = row["cost"]
+        if old_cost:
+            o_sl, o_tp = review_mod.default_stop_take(old_cost, defaults)
+            if ("stop_loss" not in data and row["stop_loss"] is not None
+                    and o_sl is not None and abs(row["stop_loss"] - o_sl) < 0.005):
+                sets.append("stop_loss = ?")
+                vals.append(d_sl)
+            if ("take_profit" not in data and row["take_profit"] is not None
+                    and o_tp is not None and abs(row["take_profit"] - o_tp) < 0.005):
+                sets.append("take_profit = ?")
+                vals.append(d_tp)
+        else:
+            if (row["stop_loss"] is None and "stop_loss" not in data
+                    and d_sl is not None):
+                sets.append("stop_loss = ?")
+                vals.append(d_sl)
+            if (row["take_profit"] is None and "take_profit" not in data
+                    and d_tp is not None):
+                sets.append("take_profit = ?")
+                vals.append(d_tp)
     for k in ("thesis", "note"):
         if k in data:
             sets.append(f"{k} = ?")
@@ -1009,8 +1026,8 @@ def review_holding_delete(holding_id: int, user=Depends(current_user),
 @app.put("/api/review/plan")
 def review_plan_save(body: ReviewPlanBody, user=Depends(current_user),
                      conn=Depends(get_conn)):
-    d = _parse_review_date(body.date) or review_mod.review_date()
-    if d > review_mod.review_date():
+    d = _parse_review_date(body.date) or review_mod.display_date()
+    if d > review_mod.display_date():
         raise HTTPException(400, "不能给未来日期写复盘计划")
     plan = review_mod.save_plan(conn, user["id"], d,
                                 body.model_dump(exclude_unset=True))

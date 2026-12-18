@@ -477,6 +477,9 @@ def test_live_date_keeps_today_intraday_and_rolls_back_weekend():
     assert review.review_date(datetime(2026, 12, 16, 10, 0, tzinfo=tz)) == date(2026, 12, 15)
     # 周六 → 周五
     assert etf_flow.live_date(datetime(2026, 12, 19, 12, 0, tzinfo=tz)) == date(2026, 12, 18)
+    # 交易日开盘前（09:30 前）→ 上一交易日，与复盘默认显示日一致
+    assert etf_flow.live_date(datetime(2026, 12, 16, 9, 0, tzinfo=tz)) == date(2026, 12, 15)
+    assert etf_flow.live_date(datetime(2026, 10, 5, 10, 0, tzinfo=tz)) == date(2026, 9, 30)
 
 
 def test_collect_day_skips_when_no_session_today(conn, monkeypatch):

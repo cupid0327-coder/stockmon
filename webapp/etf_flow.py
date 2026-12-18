@@ -96,17 +96,16 @@ def _iso(d):
 
 
 def live_date(now=None):
-    """ETF 资金对应的「当天」：交易日（含盘中）取当日，周末回退上一工作日。
+    """ETF 资金对应的「当天」：交易日开盘后（09:30 起，含盘中）取当日，
+    开盘前 / 周末 / 法定休市日回退上一交易日。
 
-    与复盘页 review_date（15:05 前回退上一交易日）不同：盘中也要能看到
-    当天的实时 ETF 资金动向，所以这里不做 15:05 回退；法定节假日按项目
-    统一口径近似（当日无行情时不写行，见 collect_day）。
+    与复盘 review_date（15:05 前回退上一交易日）不同：盘中也要能看到当天的
+    实时 ETF 资金动向，所以这里不做 15:05 回退；休市日/开盘前回退到上一
+    交易日，避免页面默认落到一个没有行情的日期上。口径与复盘页默认显示日
+    review.display_date 完全一致。
     """
     cur = now or review_mod.cn_now()
-    d = cur.date()
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d
+    return review_mod.display_date(cur)
 
 
 def _now_iso():

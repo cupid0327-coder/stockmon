@@ -224,6 +224,64 @@ def test_postclose_refresh_due_window():
     assert s._postclose_refresh_due(datetime(2026, 12, 18, 16, 29, tzinfo=tz)) is True
     assert s._postclose_refresh_due(datetime(2026, 12, 18, 16, 30, tzinfo=tz)) is False
     assert s._postclose_refresh_due(datetime(2026, 12, 19, 16, 5, tzinfo=tz)) is False
+    assert s._postclose_refresh_due(datetime(2026, 10, 1, 16, 5, tzinfo=tz)) is False  # 国庆休市
+
+
+def test_midday_refresh_due_window():
+    """午间刷新窗口：A 股交易日 12:00 起 30 分钟内，周末与法定休市日不触发。"""
+    s = Scheduler()
+    tz = scheduler.TZ
+    assert s._midday_refresh_due(datetime(2026, 12, 18, 11, 59, tzinfo=tz)) is False
+    assert s._midday_refresh_due(datetime(2026, 12, 18, 12, 0, tzinfo=tz)) is True
+    assert s._midday_refresh_due(datetime(2026, 12, 18, 12, 29, tzinfo=tz)) is True
+    assert s._midday_refresh_due(datetime(2026, 12, 18, 12, 30, tzinfo=tz)) is False
+    assert s._midday_refresh_due(datetime(2026, 12, 19, 12, 5, tzinfo=tz)) is False
+    assert s._midday_refresh_due(datetime(2026, 10, 1, 12, 5, tzinfo=tz)) is False  # 国庆休市
+
+
+def test_tick_routes_midday_refresh(conn, monkeypatch):
+    """12 点档 tick 走午间刷新；同日完成后不再触发，且不占用盘后标记。"""
+    s = Scheduler()
+    calls = []
+    monkeypatch.setattr(s, "_tick_midday",
+                        lambda now: calls.append(now) or {"status": "ok"})
+    tz = scheduler.TZ
+    s.tick(now=datetime(2026, 12, 18, 12, 2, tzinfo=tz))
+    assert len(calls) == 1
+    s._last_midday_refresh = "2026-12-18"
+    s.tick(now=datetime(2026, 12, 18, 12, 7, tzinfo=tz))
+    assert len(calls) == 1
+    assert s._last_review_refresh is None
+
+
+def test_midday_refresh_forces_both_and_marks_done(conn, monkeypatch):
+    """午间刷新强制重采 ETF 资金与复盘快照，成功后当日只做一次并留跑批记录。"""
+    from webapp import etf_flow, review
+    s = Scheduler()
+    tz = scheduler.TZ
+    now = datetime(2026, 12, 18, 12, 2, tzinfo=tz)
+    calls = []
+
+    def fake_flow(c, d=None, force=False):
+        calls.append(("etf", d, force))
+        _seed_etf_row(conn, d.isoformat())
+        return {"notes": []}
+
+    def fake_auto(c, d, force=False):
+        calls.append(("review", d, force))
+        return {"notes": []}, False
+
+    monkeypatch.setattr(etf_flow, "get_flow", fake_flow)
+    monkeypatch.setattr(review, "get_auto", fake_auto)
+    monkeypatch.setattr(review, "archive_all_pnl", lambda c, d: {})
+    r = s._tick_midday(now)
+    assert r["status"] == "ok" and r["degraded"] is False
+    assert calls == [("etf", date(2026, 12, 18), True),
+                     ("review", date(2026, 12, 18), True)]
+    assert s._last_midday_refresh == "2026-12-18"
+    assert s._last_review_refresh is None
+    row = conn.execute("SELECT window, reason FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+    assert row["window"] == "midday" and "午间自动刷新" in row["reason"]
 
 
 def test_tick_routes_postclose_refresh(conn, monkeypatch):

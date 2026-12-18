@@ -21,7 +21,7 @@ import logging
 import re
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date as date_cls, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from . import baseline_gen, quotes as quotes_mod
 
@@ -97,27 +97,72 @@ def cn_now():
     return datetime.now(CN_TZ)
 
 
-def _prev_weekday(d):
-    d = d - timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d
+# A 股休市日（工作日但不开市；周末本来就不开市，不在此列）。
+# 来源：上交所休市安排通知（2025 / 2026 上证公告〔2025〕45 号 / 2027 证监会安排）。
+# 日历未覆盖的年份按「周末休市」近似；新一年安排公布后在此追加即可。
+CN_HOLIDAYS = {
+    # 2025
+    date(2025, 1, 1),
+    date(2025, 1, 28), date(2025, 1, 29), date(2025, 1, 30), date(2025, 1, 31),
+    date(2025, 2, 3), date(2025, 2, 4),
+    date(2025, 4, 4),
+    date(2025, 5, 1), date(2025, 5, 2), date(2025, 5, 5),
+    date(2025, 6, 2),
+    date(2025, 10, 1), date(2025, 10, 2), date(2025, 10, 3), date(2025, 10, 6),
+    date(2025, 10, 7), date(2025, 10, 8),
+    # 2026
+    date(2026, 1, 1), date(2026, 1, 2),
+    date(2026, 2, 16), date(2026, 2, 17), date(2026, 2, 18), date(2026, 2, 19),
+    date(2026, 2, 20), date(2026, 2, 23),
+    date(2026, 4, 6),
+    date(2026, 5, 1), date(2026, 5, 4), date(2026, 5, 5),
+    date(2026, 6, 19),
+    date(2026, 9, 25),
+    date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5), date(2026, 10, 6),
+    date(2026, 10, 7),
+    # 2027
+    date(2027, 1, 1),
+    date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9), date(2027, 2, 10),
+    date(2027, 2, 11), date(2027, 2, 12),
+    date(2027, 4, 5),
+    date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+    date(2027, 6, 9),
+    date(2027, 9, 15),
+    date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5), date(2027, 10, 6),
+    date(2027, 10, 7),
+}
+
+
+def is_trading_day(d):
+    """是否 A 股交易日：工作日且不在休市日历里。"""
+    return d.weekday() < 5 and d not in CN_HOLIDAYS
 
 
 def prev_trading_day(d):
-    """上一交易日（周末回退；法定节假日按项目统一口径近似）。"""
-    return _prev_weekday(d)
+    """上一交易日（跳过周末与法定休市日）。"""
+    d = d - timedelta(days=1)
+    while not is_trading_day(d):
+        d -= timedelta(days=1)
+    return d
 
 
 def review_date(now=None):
-    """复盘对应的交易日：交易日 15:05 前取上一交易日，周末回退到周五。"""
+    """已收盘定稿的复盘日：交易日 15:05 前取上一交易日；周末/休市日回退到上一交易日。"""
     cur = now or cn_now()
     d = cur.date()
-    if d.weekday() < 5 and (cur.hour, cur.minute) < (15, 5):
-        d -= timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
+    if not is_trading_day(d) or (cur.hour, cur.minute) < (15, 5):
+        d = prev_trading_day(d)
     return d
+
+
+def display_date(now=None):
+    """复盘页默认显示日：交易日开盘后（09:30 起）显示当天；开盘前 / 周末 / 休市日
+    显示上一交易日（即上一个工作日的盘后信息）。"""
+    cur = now or cn_now()
+    d = cur.date()
+    if is_trading_day(d) and (cur.hour, cur.minute) >= (9, 30):
+        return d
+    return prev_trading_day(d)
 
 
 def _iso(d):
@@ -1027,8 +1072,12 @@ def collect_auto(conn, d):
 
 
 def get_auto(conn, d, force=False):
-    """读取/刷新某交易日自动数据快照 → (auto, cached)。"""
-    today = review_date()
+    """读取/刷新某交易日自动数据快照 → (auto, cached)。
+
+    「今天」= display_date()：交易日开盘后就是当天（盘中也能看当日实时数据），
+    开盘前/周末/休市日则是上一交易日（其盘后快照可读、必要时可重采）。
+    """
+    today = display_date()
     if d > today:
         raise ValueError("不能复盘未来日期")
     row = conn.execute(
@@ -1090,8 +1139,12 @@ def _watch_state(w):
     return _WATCH_STATUS.get(st)
 
 
-def evaluate_holdings(conn, user_id, rows=None):
-    """持仓评估：实时行情 + 盈亏 + 止损/止盈触发 + 关联自选状态。"""
+def evaluate_holdings(conn, user_id, rows=None, qmap=None):
+    """持仓评估：实时行情 + 盈亏 + 止损/止盈触发 + 关联自选状态。
+
+    qmap 可由调用方预先批量取好（`archive_all_pnl` 多用户共用一次行情请求）；
+    为 None 时才自行调用 fetch_quotes。
+    """
     if rows is None:
         rows = conn.execute(
             "SELECT * FROM review_holdings WHERE user_id = ? ORDER BY id",
@@ -1099,15 +1152,16 @@ def evaluate_holdings(conn, user_id, rows=None):
     rows = list(rows)
     if not rows:
         return []
-    qrows = [{"market": r["market"], "code": r["code"],
-              "sina_code": r["sina_code"], "secid": r["secid"]}
-             for r in rows if r["sina_code"]]
-    qmap = {}
-    if qrows:
-        try:
-            qmap, _ = quotes_mod.fetch_quotes(qrows)
-        except Exception as e:
-            log.info("review holdings quotes failed: %s", e)
+    if qmap is None:
+        qrows = [{"market": r["market"], "code": r["code"],
+                  "sina_code": r["sina_code"], "secid": r["secid"]}
+                 for r in rows if r["sina_code"]]
+        qmap = {}
+        if qrows:
+            try:
+                qmap, _ = quotes_mod.fetch_quotes(qrows)
+            except Exception as e:
+                log.info("review holdings quotes failed: %s", e)
     watch = {}
     for r in conn.execute(
             "SELECT i.id, i.market, i.code, i.name, i.ma250, i.last_price, "
@@ -1188,7 +1242,11 @@ def _sum_known(holdings, key):
 
 
 def holdings_summary(holdings):
-    """持仓汇总：触发计数 + 金额口径（市值 / 当日盈亏 / 累计盈亏）。"""
+    """持仓汇总：触发计数 + 金额口径（市值 / 当日盈亏 / 累计盈亏）。
+
+    金额为各持仓按原币种直接相加（不做汇率换算）；`us` 单独给出美股部分小计，
+    方便前端在混合币种时如实提示。
+    """
     market_value = _sum_known(holdings, "market_value")
     cost_value = _sum_known(holdings, "cost_value")
     today_pnl = _sum_known(holdings, "today_pnl")
@@ -1199,6 +1257,16 @@ def holdings_summary(holdings):
         today_pct = round(today_pnl / base * 100, 2) if base > 0 else None
     if total_pnl is not None and cost_value:
         total_pct = round(total_pnl / cost_value * 100, 2)
+    us_rows = [h for h in holdings if str(h.get("market") or "").startswith("us_")]
+    us = None
+    if us_rows:
+        us = {
+            "count": len(us_rows),
+            "market_value": _sum_known(us_rows, "market_value"),
+            "cost_value": _sum_known(us_rows, "cost_value"),
+            "today_pnl": _sum_known(us_rows, "today_pnl"),
+            "total_pnl": _sum_known(us_rows, "total_pnl"),
+        }
     return {
         "count": len(holdings),
         "stopped": sum(1 for h in holdings if h["stop_hit"]),
@@ -1210,6 +1278,7 @@ def holdings_summary(holdings):
         "market_value": market_value, "cost_value": cost_value,
         "today_pnl": today_pnl, "today_pnl_pct": today_pct,
         "total_pnl": total_pnl, "total_pnl_pct": total_pct,
+        "us": us,
     }
 
 
@@ -1268,6 +1337,7 @@ def default_stop_take(cost, defaults):
 def _pnl_detail(holdings):
     return [{
         "id": h["id"], "code": h["code"], "name": h["name"],
+        "market": h.get("market"),
         "shares": h.get("shares"), "price": h.get("price"),
         "prev_close": h.get("prev_close"), "change_pct": h.get("change_pct"),
         "market_value": h.get("market_value"),
@@ -1276,12 +1346,13 @@ def _pnl_detail(holdings):
     } for h in holdings]
 
 
-def archive_pnl(conn, user_id, d, holdings=None):
+def archive_pnl(conn, user_id, d, holdings=None, min_interval=0):
     """留档某用户某日的持仓盈亏汇总（每个用户每天一行，覆盖写）。
 
     以下情况不写、返回 None（保护已有留档不被坏数据覆盖）：
     - 行情全部缺失（断网/数据源故障），金额全是 None；
-    - A 股持仓的行情日期与留档日不一致（法定节假日拿到的是上一交易日行情）。
+    - A 股持仓的行情日期与留档日不一致（法定节假日拿到的是上一交易日行情）；
+    - min_interval > 0 且距上次留档不足该秒数（页面反复刷新时节流）。
     """
     if holdings is None:
         holdings = evaluate_holdings(conn, user_id)
@@ -1294,6 +1365,17 @@ def archive_pnl(conn, user_id, d, holdings=None):
                 and not str(h.get("market") or "").startswith("us_")}
     if cn_dates and _iso(d) not in cn_dates:
         return None
+    if min_interval:
+        prev = conn.execute(
+            "SELECT updated_at FROM review_pnl_daily WHERE user_id = ? AND date = ?",
+            (user_id, _iso(d))).fetchone()
+        if prev and prev["updated_at"]:
+            try:
+                age = (datetime.now() - datetime.fromisoformat(prev["updated_at"])).total_seconds()
+                if 0 <= age < min_interval:
+                    return None
+            except Exception:
+                pass
     s = holdings_summary(holdings)
     conn.execute(
         "INSERT INTO review_pnl_daily (user_id, date, market_value, cost_value, "
@@ -1311,13 +1393,36 @@ def archive_pnl(conn, user_id, d, holdings=None):
 
 
 def archive_all_pnl(conn, d):
-    """调度器用：给所有有持仓的用户留档当日盈亏（单个用户失败不影响其它人）。"""
-    uids = [r["user_id"] for r in conn.execute(
-        "SELECT DISTINCT user_id FROM review_holdings").fetchall()]
-    out = {}
-    for uid in uids:
+    """调度器用：给所有有持仓的用户留档当日盈亏。
+
+    所有用户持仓合并成一次批量行情请求（每个标的只取一次），再按用户分别评估、
+    留档；单个用户失败不影响其它人。
+    """
+    rows = conn.execute(
+        "SELECT * FROM review_holdings ORDER BY user_id, id").fetchall()
+    if not rows:
+        return {}
+    qrows, seen = [], set()
+    for r in rows:
+        key = (r["market"], r["code"])
+        if r["sina_code"] and key not in seen:
+            seen.add(key)
+            qrows.append({"market": r["market"], "code": r["code"],
+                          "sina_code": r["sina_code"], "secid": r["secid"]})
+    qmap = {}
+    if qrows:
         try:
-            s = archive_pnl(conn, uid, d)
+            qmap, _ = quotes_mod.fetch_quotes(qrows)
+        except Exception as e:
+            log.info("pnl archive quotes failed: %s", e)
+    by_user = {}
+    for r in rows:
+        by_user.setdefault(r["user_id"], []).append(r)
+    out = {}
+    for uid, urows in by_user.items():
+        try:
+            holdings = evaluate_holdings(conn, uid, rows=urows, qmap=qmap)
+            s = archive_pnl(conn, uid, d, holdings)
             if s:
                 out[uid] = s
         except Exception as e:
@@ -1325,16 +1430,104 @@ def archive_all_pnl(conn, d):
     return out
 
 
+def _archived_pnl_row(conn, user_id, d):
+    row = conn.execute(
+        "SELECT market_value, cost_value, today_pnl, total_pnl, detail_json, updated_at "
+        "FROM review_pnl_daily WHERE user_id = ? AND date = ?",
+        (user_id, _iso(d))).fetchone()
+    if not row:
+        return None, []
+    try:
+        detail = json.loads(row["detail_json"] or "[]")
+    except Exception:
+        detail = []
+    return dict(row), (detail if isinstance(detail, list) else [])
+
+
+def apply_archived_pnl(conn, user_id, d, holdings):
+    """历史日期回看：用当日留档的逐只明细覆盖持仓的行情/盈亏字段。
+
+    返回 (holdings, archived)。该日没有留档时原样返回、archived=False，
+    前端据此提示「该日期无留档，持仓按最新行情显示」。留档里没有的持仓
+    （当天之后才添加的）清空行情字段并标「当日无留档」，避免拿实时盈亏
+    冒充历史某日。
+    """
+    row, detail = _archived_pnl_row(conn, user_id, d)
+    if not row:
+        return holdings, False
+    by_id = {x.get("id"): x for x in detail
+             if isinstance(x, dict) and x.get("id") is not None}
+    by_code = {x.get("code"): x for x in detail
+               if isinstance(x, dict) and x.get("code")}
+    out = []
+    for h in holdings:
+        h = dict(h)
+        a = by_id.get(h["id"]) or by_code.get(h["code"])
+        if not a:
+            h.update({
+                "price": None, "prev_close": None, "change_pct": None,
+                "market_value": None, "today_pnl": None, "total_pnl": None,
+                "pnl_pct": None, "stop_hit": False, "target_hit": False,
+                "stop_dist_pct": None, "state": "当日无留档", "state_cls": "flat",
+                "watch": None, "archived": True,
+            })
+        else:
+            price = a.get("price")
+            stop, target = h.get("stop_loss"), h.get("take_profit")
+            stop_hit = bool(price and stop and price <= stop)
+            target_hit = bool(price and target and price >= target)
+            stop_dist = round((price / stop - 1) * 100, 2) if (price and stop) else None
+            state, cls = "未触发条件", "flat"
+            if stop_hit:
+                state, cls = "触发止损", "danger"
+            elif target_hit:
+                state, cls = "触发止盈", "ok"
+            h.update({
+                "price": price, "prev_close": a.get("prev_close"),
+                "change_pct": a.get("change_pct"),
+                "market_value": a.get("market_value"),
+                "today_pnl": a.get("today_pnl"),
+                "total_pnl": a.get("total_pnl"),
+                "pnl_pct": a.get("pnl_pct"),
+                "stop_hit": stop_hit, "target_hit": target_hit,
+                "stop_dist_pct": stop_dist, "state": state, "state_cls": cls,
+                "watch": None, "archived": True,
+            })
+        out.append(h)
+    return out, True
+
+
 def pnl_history(conn, user_id, days=30, end=None):
-    """每日盈亏统计：按日倒序返回留档的市值 / 当日盈亏 / 累计盈亏。"""
-    end = end or review_date()
+    """每日盈亏统计：按日倒序返回留档的市值 / 当日盈亏 / 累计盈亏。
+
+    附带当日收益率（today_pnl_pct）、累计收益率（total_pnl_pct）与逐只明细
+    （detail，用于前端按日展开）。
+    """
+    end = end or display_date()
     days = max(1, min(365, int(days or 30)))
     start = end - timedelta(days=days - 1)
     rows = conn.execute(
-        "SELECT date, market_value, cost_value, today_pnl, total_pnl, updated_at "
-        "FROM review_pnl_daily WHERE user_id = ? AND date BETWEEN ? AND ? "
+        "SELECT date, market_value, cost_value, today_pnl, total_pnl, "
+        "detail_json, updated_at FROM review_pnl_daily "
+        "WHERE user_id = ? AND date BETWEEN ? AND ? "
         "ORDER BY date DESC", (user_id, _iso(start), _iso(end))).fetchall()
-    items = [dict(r) for r in rows]
+    items = []
+    for r in rows:
+        it = dict(r)
+        detail_raw = it.pop("detail_json", None)
+        mv, cv = it.get("market_value"), it.get("cost_value")
+        tp, tot = it.get("today_pnl"), it.get("total_pnl")
+        it["today_pnl_pct"] = (round(tp / (mv - tp) * 100, 2)
+                               if (tp is not None and mv is not None and (mv - tp) > 0)
+                               else None)
+        it["total_pnl_pct"] = (round(tot / cv * 100, 2)
+                               if (tot is not None and cv) else None)
+        try:
+            detail = json.loads(detail_raw or "[]")
+        except Exception:
+            detail = []
+        it["detail"] = detail if isinstance(detail, list) else []
+        items.append(it)
     return {"start": _iso(start), "end": _iso(end), "days": days,
             "count": len(items), "items": items}
 
@@ -1427,20 +1620,27 @@ def build_suggestions(auto, holdings, conn, user_id):
 
 def build_review(conn, user_id, d=None, force=False):
     now = cn_now()
-    d = d or review_date(now)
+    today = display_date(now)
+    d = d or today
     auto, cached = get_auto(conn, d, force)
     holdings = evaluate_holdings(conn, user_id)
     plan = load_plan(conn, user_id, d)
-    # 当天（或周末回看周五收盘）打开/刷新复盘即留档当日盈亏；交易日 15:05 前
-    # review_date 仍指向上一交易日、而行情是当日的，不能把当日盘中盈亏写到上一交易日
-    if (holdings and d == review_date(now)
-            and (now.weekday() >= 5 or d == now.date())):
+    historical = d < today
+    archived = None
+    if historical:
+        # 历史日期：持仓按当日留档回放（没有留档才退回实时行情并提示）
+        holdings, archived = apply_archived_pnl(conn, user_id, d, holdings)
+    # 当天（或休市日回看上一交易日盘后）打开/刷新复盘即留档当日盈亏；交易日
+    # 15:05 前 review_date 仍指向上一交易日、而行情是当日的，不能把当日盘中
+    # 盈亏写到上一交易日
+    if (holdings and not historical and d == review_date(now)):
         try:
-            archive_pnl(conn, user_id, d, holdings)
+            archive_pnl(conn, user_id, d, holdings, min_interval=60)
         except Exception as e:
             log.info("pnl archive on review failed: %s", e)
     return {
         "date": _iso(d),
+        "today": _iso(today),
         "asof": auto.get("asof"),
         "cached": cached,
         "notes": auto.get("notes") or [],
@@ -1462,6 +1662,7 @@ def build_review(conn, user_id, d=None, force=False):
                                        "dt_top": [], "prev_zt": None},
         "step4": {"title": "查持仓", "holdings": holdings,
                   "summary": holdings_summary(holdings),
+                  "archived": archived,
                   "defaults": holding_defaults(conn, user_id),
                   "pnl_history": pnl_history(conn, user_id, 14, d)},
         "step5": {"title": "写计划", "plan": plan,
@@ -1502,7 +1703,7 @@ def mainline_history(conn, days=30, end=None):
     上榜 = 当日复盘快照 step2.candidates 命中（涨幅/资金/广度三条件，或新浪兜底涨幅口径）。
     连续天数按「相邻快照交易日 + 自然日间隔 ≤4 天」计算，避免漏档日期被误算成连续。
     """
-    end = end or review_date()
+    end = end or display_date()
     days = max(1, min(365, int(days or 30)))
     start = end - timedelta(days=days - 1)
     rows = conn.execute(
@@ -1561,7 +1762,7 @@ def mainline_history(conn, days=30, end=None):
         prev = ds[0]
         for d in ds[1:]:
             i_prev, i_cur = idx.get(prev), idx.get(d)
-            gap = (date_cls.fromisoformat(d) - date_cls.fromisoformat(prev)).days
+            gap = (date.fromisoformat(d) - date.fromisoformat(prev)).days
             if i_prev is not None and i_cur == i_prev + 1 and gap <= 4:
                 cur += 1
             else:

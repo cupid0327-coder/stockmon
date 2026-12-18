@@ -1901,6 +1901,10 @@ async function loadRuns() {
 /* ---------------- daily review（每日复盘五步法） ---------------- */
 let reviewState = null;
 let reviewDate = "";
+let holdDefaults = { stop_loss_pct: 8, take_profit_pct: 15 };
+let pnlHistDays = 14;
+let pnlHistData = null;
+const pnlOpen = new Set();     // 每日盈亏表中展开逐只明细的日期
 
 function fmtAmount(v) {
   if (v == null || isNaN(v)) return "--";
@@ -2097,18 +2101,21 @@ function rvHoldingsHTML(holdings) {
           ${h.stop_dist_pct != null ? `<span class="rv-sub-note num">距止损 ${fmtSigned(h.stop_dist_pct)}</span>` : ""}
         </div>
         <div class="rv-hold-ops">
-          <button class="icon-btn" type="button" data-rv-edit="${h.id}" title="编辑条件" aria-label="编辑条件"><span class="ic">${iconSvg("chevron-down")}</span></button>
+          <button class="icon-btn" type="button" data-rv-edit="${h.id}" title="编辑条件" aria-label="编辑条件"><span class="ic">${iconSvg("pencil")}</span></button>
           <button class="icon-btn" type="button" data-rv-del="${h.id}" title="删除持仓" aria-label="删除持仓"><span class="ic">${iconSvg("trash-2")}</span></button>
         </div>
       </div>
       <form class="rv-hold-edit" data-edit-form="${h.id}" hidden>
         <label class="mf"><span>成本价</span><input name="cost" type="number" step="0.001" min="0" value="${h.cost ?? ""}"></label>
-        <label class="mf"><span>数量（股）</span><input name="shares" type="number" step="1" min="0" value="${h.shares ?? ""}"></label>
+        <label class="mf"><span>数量（股）</span><input name="shares" type="number" step="any" min="0" value="${h.shares ?? ""}"></label>
         <label class="mf"><span>止损价</span><input name="stop_loss" type="number" step="0.001" min="0" value="${h.stop_loss ?? ""}"></label>
         <label class="mf"><span>止盈价</span><input name="take_profit" type="number" step="0.001" min="0" value="${h.take_profit ?? ""}"></label>
         <label class="mf rv-hf-thesis"><span>买入逻辑</span><input name="thesis" type="text" value="${esc(h.thesis || "")}"></label>
         <label class="mf"><span>备注</span><input name="note" type="text" value="${esc(h.note || "")}"></label>
-        <button class="btn-magnetic sm" type="submit"><span>保存</span></button>
+        <div class="rv-hold-edit-ops">
+          <button class="rv-mini-btn" type="button" data-rv-recalc="${h.id}" title="按默认比例由成本价重算止损/止盈">按默认重算</button>
+          <button class="btn-magnetic sm" type="submit"><span>保存</span></button>
+        </div>
       </form>
     </div>`;
   }).join("");
@@ -2116,52 +2123,131 @@ function rvHoldingsHTML(holdings) {
 
 function rvHoldSummaryHTML(hs) {
   if (!hs || !hs.count) return "";
-  const today = hs.today_pnl == null ? "" : ` · 今日 <b class="num ${chgClass(hs.today_pnl)}">${fmtMoney(hs.today_pnl)}</b>`;
+  const today = hs.today_pnl == null ? ""
+    : ` · <span class="rv-hs-today">今日 <b class="num ${chgClass(hs.today_pnl)}">${fmtMoney(hs.today_pnl)}</b></span>`;
   return `<span class="rv-pill rv-pill-lg rv-${hs.stopped ? "danger" : "flat"}">${hs.count} 只 · 止损 ${hs.stopped} · 止盈 ${hs.target}${today}</span>`;
+}
+
+function rvPnlDetailHTML(detail) {
+  if (!detail || !detail.length) return `<div class="rv-sub-note">该日无逐只明细</div>`;
+  return `<div class="rv-hpd-row rv-hpd-hth"><span>标的</span><span class="num">数量</span><span class="num">价格</span><span class="num">涨跌</span><span class="num">今日盈亏</span><span class="num">累计盈亏</span></div>` +
+    detail.map(d => {
+      const cur = holdCur(d.market);
+      return `<div class="rv-hpd-row">
+        <span class="rv-hpd-name">${esc(d.name || d.code)}<i>${esc(d.code || "")}</i></span>
+        <span class="num mut">${d.shares ? fmtShares(d.shares) : "--"}</span>
+        <span class="num">${fmtPrice(d.price)}</span>
+        <span class="num ${chgClass(d.change_pct)}">${d.change_pct == null ? "--" : fmtSigned(d.change_pct)}</span>
+        <span class="num ${chgClass(d.today_pnl)}">${fmtMoney(d.today_pnl, 2, cur)}</span>
+        <span class="num ${chgClass(d.total_pnl)}">${fmtMoney(d.total_pnl, 2, cur)}</span>
+      </div>`;
+    }).join("");
+}
+
+function rvPnlHistHTML(data) {
+  const items = (data && data.items) || [];
+  const range = [7, 14, 30, 60].map(n =>
+    `<button type="button" class="rv-range-btn${n === pnlHistDays ? " is-active" : ""}" data-pnl-days="${n}">近 ${n} 天</button>`).join("");
+  const head = `<div class="rv-hp-hist-head">
+      <div class="rv-sub-head">每日盈亏统计${data && data.start ? ` · ${esc(data.start)} ~ ${esc(data.end)}` : ""}（按留档价 · 点击行展开逐只明细）</div>
+      <div class="rv-range" id="rv-pnl-range" role="group" aria-label="统计区间">${range}</div>
+    </div>`;
+  if (!items.length) {
+    return head + `<div class="rv-empty">该区间暂无每日盈亏记录 —— 交易日收盘后自动留档，打开复盘页也会记录当天</div>`;
+  }
+  const maxAbs = Math.max(1, ...items.map(r => Math.abs(Number(r.today_pnl) || 0)));
+  const th = `<div class="rv-hp-row rv-hp-hth"><span>日期</span><span class="num">当日盈亏</span><span class="num">今日%</span><span class="num">累计盈亏</span><span class="num rv-hp-mv">市值</span></div>`;
+  const rows = items.map(r => {
+    const open = pnlOpen.has(r.date);
+    const tp = r.today_pnl;
+    const w = tp == null ? 0 : Math.max(2, Math.min(100, Math.abs(Number(tp)) / maxAbs * 100));
+    const dir = tp == null ? "flat" : tp > 0 ? "up" : tp < 0 ? "down" : "flat";
+    return `<div class="rv-hp-item${open ? " is-open" : ""}">
+        <button type="button" class="rv-hp-row rv-hp-btn" data-pnl-date="${esc(r.date)}" aria-expanded="${open}">
+          <span class="num rv-hp-date">${esc(r.date)}</span>
+          <span class="rv-hp-bar-cell"><i class="rv-hp-bar ${dir}" style="width:${w}%"></i><b class="num ${chgClass(tp)}">${fmtMoney(tp)}</b></span>
+          <span class="num ${chgClass(r.today_pnl_pct)}">${r.today_pnl_pct == null ? "--" : fmtSigned(r.today_pnl_pct)}</span>
+          <span class="num ${chgClass(r.total_pnl)}">${fmtMoney(r.total_pnl)}${r.total_pnl_pct == null ? "" : `<i class="rv-hp-subpct num ${chgClass(r.total_pnl_pct)}"> ${fmtSigned(r.total_pnl_pct)}</i>`}</span>
+          <span class="num mut rv-hp-mv">${fmtMoneyPlain(r.market_value)}</span>
+        </button>
+        ${open ? `<div class="rv-hp-detail">${rvPnlDetailHTML(r.detail)}</div>` : ""}
+      </div>`;
+  }).join("");
+  return head + th + rows;
 }
 
 function rvHoldPnlHTML(s4) {
   const hs = s4.summary || {};
   if (!hs.count) return "";
-  const hist = ((s4.pnl_history || {}).items) || [];
   const card = (label, val, cls, sub, subCls) =>
     `<div class="rv-hp-card"><small>${label}</small><b class="num ${cls || ""}">${val}</b><i class="num ${subCls || "mut"}">${sub || "--"}</i></div>`;
   const cards = [
     card("今日盈亏", fmtMoney(hs.today_pnl), chgClass(hs.today_pnl), hs.today_pnl_pct == null ? "--" : fmtSigned(hs.today_pnl_pct), chgClass(hs.today_pnl_pct)),
     card("累计盈亏", fmtMoney(hs.total_pnl), chgClass(hs.total_pnl), hs.total_pnl_pct == null ? "--" : fmtSigned(hs.total_pnl_pct), chgClass(hs.total_pnl_pct)),
-    card("持仓市值", fmtMoneyPlain(hs.market_value), "", `成本 ${fmtMoneyPlain(hs.cost_value)}`, "mut"),
+    card("持仓市值", fmtMoneyPlain(hs.market_value), "", hs.cost_value == null ? "--" : `成本 ${fmtMoneyPlain(hs.cost_value)}`, "mut"),
   ].join("");
   const hints = [];
-  if (hs.shares_missing) hints.push(`${hs.shares_missing} 只未填持仓数量，盈亏金额与市值未计入`);
+  if (hs.shares_missing) {
+    hints.push(hs.market_value == null
+      ? "填写持仓数量后显示盈亏金额与市值"
+      : `${hs.shares_missing} 只未填持仓数量，盈亏金额与市值未计入`);
+  }
   if ((s4.holdings || []).some(h => holdCur(h.market) === "$")) hints.push("含美股持仓：汇总金额按原币种直接相加，未换算汇率（美股单只按 $ 显示）");
-  const hint = hints.length ? `<div class="rv-sub-note">${hints.join("；")}</div>` : "";
-  const rows = hist.length
-    ? `<div class="rv-hp-row rv-hp-hth"><span>日期</span><span class="num">当日盈亏</span><span class="num">累计盈亏</span><span class="num">市值</span></div>` +
-      hist.map(r => `<div class="rv-hp-row">
-        <span class="num rv-hp-date">${esc(String(r.date).slice(5))}</span>
-        <span class="num ${chgClass(r.today_pnl)}">${fmtMoney(r.today_pnl)}</span>
-        <span class="num ${chgClass(r.total_pnl)}">${fmtMoney(r.total_pnl)}</span>
-        <span class="num mut">${fmtMoneyPlain(r.market_value)}</span>
-      </div>`).join("")
-    : `<div class="rv-empty">暂无每日盈亏记录 —— 交易日收盘后自动留档，打开复盘页也会记录当天</div>`;
+  if (s4.archived === false) hints.push("该日期无持仓盈亏留档，持仓按最新行情显示");
+  else if (s4.archived === true) hints.push("持仓按当日留档价回放");
+  const hint = hints.length ? `<div class="rv-sub-note rv-hp-hint">${hints.join("；")}</div>` : "";
   return `<div class="rv-hp-cards">${cards}</div>${hint}
-    <div class="rv-hp-hist">
-      <div class="rv-sub-head">每日盈亏统计（近 14 天 · 按收盘价留档）</div>
-      ${rows}
-    </div>`;
+    <div class="rv-hp-hist" id="rv-pnl-hist">${rvPnlHistHTML(pnlHistData)}</div>`;
+}
+
+let pnlHistSeq = 0;
+
+async function loadPnlHistory(days) {
+  if (days) pnlHistDays = days;
+  const box = $("#rv-pnl-hist");
+  if (!box) return;
+  const seq = ++pnlHistSeq;
+  try {
+    const q = new URLSearchParams({ days: String(pnlHistDays) });
+    if (reviewDate) q.set("end", reviewDate);
+    const d = await api("/api/review/holdings/pnl-history?" + q.toString());
+    if (seq !== pnlHistSeq) return;
+    pnlHistData = d;
+    box.innerHTML = rvPnlHistHTML(d);
+  } catch (e) {
+    if (seq !== pnlHistSeq) return;
+    box.innerHTML = `<div class="rv-empty">${esc(e.message || "每日盈亏统计加载失败")}</div>`;
+  }
+}
+
+function rvDefaultStopTake(cost, defs) {
+  const d = defs || holdDefaults;
+  const c = Number(cost);
+  if (!(c > 0)) return [null, null];
+  const sl = Math.round(c * (1 - d.stop_loss_pct / 100) * 1000) / 1000;
+  const tp = Math.round(c * (1 + d.take_profit_pct / 100) * 1000) / 1000;
+  return [sl > 0 ? sl : null, tp > 0 ? tp : null];
+}
+
+function rvUpdateCostPreview() {
+  const f = $("#rv-hold-form");
+  if (!f) return;
+  const costEl = f.querySelector('[name="cost"]');
+  const slEl = f.querySelector('[name="stop_loss"]');
+  const tpEl = f.querySelector('[name="take_profit"]');
+  if (!costEl || !slEl || !tpEl) return;
+  const [sl, tp] = rvDefaultStopTake(costEl.value);
+  slEl.placeholder = sl != null ? `留空 → ${sl}` : `留空按默认 -${holdDefaults.stop_loss_pct}%`;
+  tpEl.placeholder = tp != null ? `留空 → ${tp}` : `留空按默认 +${holdDefaults.take_profit_pct}%`;
 }
 
 function applyHoldDefaults(defs) {
   const sl = defs.stop_loss_pct ?? 8, tp = defs.take_profit_pct ?? 15;
+  holdDefaults = { stop_loss_pct: sl, take_profit_pct: tp };
   const slEl = $("#rv-def-sl"), tpEl = $("#rv-def-tp");
   if (slEl) slEl.value = sl;
   if (tpEl) tpEl.value = tp;
-  const f = $("#rv-hold-form");
-  if (f) {
-    const a = f.querySelector('[name="stop_loss"]'), b = f.querySelector('[name="take_profit"]');
-    if (a) a.placeholder = `留空按默认 -${sl}%`;
-    if (b) b.placeholder = `留空按默认 +${tp}%`;
-  }
+  rvUpdateCostPreview();
 }
 
 function rvSuggestHTML(list) {
@@ -2429,7 +2515,23 @@ function rvHistoryHTML(items, cur) {
 function renderReview(d) {
   const s1 = d.step1 || {}, s2 = d.step2 || {}, s3 = d.step3 || {}, s4 = d.step4 || {}, s5 = d.step5 || {};
   const dt = $("#rv-date");
-  if (d.date) { dt.value = d.date; dt.max = d.date; }
+  if (d.date) { dt.value = d.date; dt.max = d.today || d.date; }
+  // 默认显示「最新复盘日」（交易日盘中=当天，休市/开盘前=上一交易日盘后）；
+  // 选到更早的日期即为回看历史，给出提示与「回到最新」入口
+  const isHist = !!(d.today && d.date && d.date < d.today);
+  const btnToday = $("#rv-date-today");
+  if (btnToday) btnToday.hidden = !isHist;
+  const dateNote = $("#rv-date-note");
+  if (dateNote) {
+    const msgs = [];
+    if (isHist) {
+      msgs.push(`正在回看历史复盘 ${d.date}（最新复盘日 ${d.today}）`);
+      if (s4.archived === true) msgs.push("持仓按当日留档价回放");
+      else if (s4.archived === false) msgs.push("该日无持仓盈亏留档，持仓按最新行情显示");
+    }
+    dateNote.hidden = !msgs.length;
+    dateNote.textContent = msgs.join(" · ");
+  }
   $("#rv-asof").textContent = d.asof ? `数据截至 ${d.asof}${d.cached ? " · 快照" : " · 刚刚更新"}` : "";
   const notes = $("#rv-notes");
   if (d.notes && d.notes.length) {
@@ -2469,6 +2571,7 @@ function renderReview(d) {
   const hs = s4.summary || {};
   $("#rv-hold-summary").innerHTML = rvHoldSummaryHTML(hs);
   $("#rv-holdings").innerHTML = rvHoldingsHTML(s4.holdings || []);
+  pnlHistData = s4.pnl_history || { items: [] };
   $("#rv-hold-pnl").innerHTML = rvHoldPnlHTML(s4);
   applyHoldDefaults(s4.defaults || {});
 
@@ -2492,6 +2595,7 @@ async function loadReview(refresh = false) {
   loadReviewHistory();
   loadMainlineHistory();
   loadEtfFlow(refresh);
+  if (pnlHistDays !== 14) loadPnlHistory();   // 保持用户选的统计区间
 }
 
 async function loadReviewHistory() {
@@ -2549,6 +2653,15 @@ function initReview() {
       if (reviewState) renderReview(reviewState);
     });
   });
+  const btnToday = $("#rv-date-today");
+  if (btnToday) btnToday.addEventListener("click", () => {
+    reviewDate = "";
+    etfPinnedDate = "";
+    pnlOpen.clear();
+    loadReview().catch(err => toast(err.message, true));
+  });
+  const costInp = $("#rv-hold-form [name=cost]");
+  if (costInp) costInp.addEventListener("input", rvUpdateCostPreview);
   $("#rv-plan-save").addEventListener("click", saveReviewPlan);
   $$("#rv-ml-range [data-days]").forEach(btn => btn.addEventListener("click", () => {
     $$("#rv-ml-range [data-days]").forEach(b => b.classList.toggle("is-active", b === btn));
@@ -2601,6 +2714,28 @@ function initReview() {
     } finally { btn.disabled = false; }
   });
   panel.addEventListener("click", async e => {
+    const pnlRange = e.target.closest("[data-pnl-days]");
+    if (pnlRange) { loadPnlHistory(Number(pnlRange.dataset.pnlDays)); return; }
+    const pnlRow = e.target.closest("[data-pnl-date]");
+    if (pnlRow) {
+      const ds = pnlRow.dataset.pnlDate;
+      if (pnlOpen.has(ds)) pnlOpen.delete(ds); else pnlOpen.add(ds);
+      const box = $("#rv-pnl-hist");
+      if (box) box.innerHTML = rvPnlHistHTML(pnlHistData || { items: [] });
+      return;
+    }
+    const recalc = e.target.closest("[data-rv-recalc]");
+    if (recalc) {
+      const form = recalc.closest(".rv-hold-edit");
+      if (!form) return;
+      const cost = form.querySelector('[name="cost"]').value;
+      const [sl, tp] = rvDefaultStopTake(cost);
+      if (sl == null) { toast("请先填写成本价", true); return; }
+      form.querySelector('[name="stop_loss"]').value = sl;
+      form.querySelector('[name="take_profit"]').value = tp;
+      toast(`已按默认 -${holdDefaults.stop_loss_pct}% / +${holdDefaults.take_profit_pct}% 重算`);
+      return;
+    }
     const hist = e.target.closest("[data-rv-date]");
     if (hist) {
       reviewDate = hist.dataset.rvDate;
@@ -2689,7 +2824,12 @@ function nav(name) {
   $$(".rail-item, .tab").forEach(b => b.classList.toggle("is-active", b.dataset.nav === name));
   if (name === "dashboard") { loadDashboard(); loadEvents(); }
   if (name === "watchlist") loadWatchlist();
-  if (name === "review") { etfPinnedDate = ""; loadReview().catch(e => toast(e.message, true)); }
+  if (name === "review") {
+    reviewDate = "";       // 每次进入复盘页都回到默认显示日（当天 / 上一交易日）
+    etfPinnedDate = "";
+    pnlOpen.clear();
+    loadReview().catch(e => toast(e.message, true));
+  }
   if (name === "logs") loadRuns();
   if (name === "admin") { loadAdmin(); loadMailSettings(); }
   history.replaceState(null, "", "#/" + name);
