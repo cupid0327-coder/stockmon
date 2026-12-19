@@ -119,7 +119,7 @@ class Scheduler:
         if self._last_weekly == today:
             return
         rows = conn.execute(
-            "SELECT id, market, code FROM instruments WHERE enabled = 1").fetchall()
+            "SELECT id, market, code, name FROM instruments WHERE enabled = 1").fetchall()
         ok = fail = 0
         for r in rows:
             try:
@@ -129,6 +129,17 @@ class Scheduler:
                     "weekly_macd=? WHERE id=?",
                     (b["ma250"], b["ma250_asof"], b["last_price"],
                      b["weekly_macd"], r["id"]))
+                # 名称只在添加那一刻从行情源抄来，之后不再更新。除权除息日前后各家给的
+                # 都是交易所的当日标签（"XD贵州茅"），持仓同步时又抄了一份。趁这次解析
+                # 把自选与同名持仓一起换成干净的证券简称（resolve 会过 clean_cn_name）
+                if (r["market"] in ("cn_stock", "cn_etf") and b.get("name")
+                        and baseline_gen.cn_exdiv_label(r["name"])
+                        and not baseline_gen.cn_exdiv_label(b["name"])):
+                    conn.execute("UPDATE instruments SET name=? WHERE id=?",
+                                 (b["name"], r["id"]))
+                    conn.execute(
+                        "UPDATE review_holdings SET name=? WHERE market=? AND code=? "
+                        "AND name=?", (b["name"], r["market"], r["code"], r["name"]))
                 # 逐标的提交：每个都含网络请求，整批跑完再提交的话中途
                 # 出错/重启会让已完成的部分全部回滚
                 conn.commit()
@@ -168,6 +179,14 @@ class Scheduler:
         win = _load_detector().window_of(now)
         if win is None and not force:
             return {"status": "skipped", "reason": "outside trading windows",
+                    "at": now.isoformat(timespec="seconds")}
+        # A 股法定休市日多在周一至周五，window_of 只认周末，照样给出 intraday / close。
+        # 当日没有行情（检测器自己也只会整轮静默），每 5 分钟拉一遍全量行情再起一个
+        # 子进程是纯空转：按交易日历直接跳过。手动「立即检测」（force）与美股窗口不受影响
+        from . import review as review_mod
+        if (win in ("intraday", "close") and not force
+                and not review_mod.is_trading_day(now.date())):
+            return {"status": "skipped", "reason": "cn market closed (holiday)",
                     "at": now.isoformat(timespec="seconds")}
 
         with self._run_lock:
@@ -390,8 +409,14 @@ class Scheduler:
         emitted = []
         close = kind in ("close", "us_close")
         if kind in ("intraday", "close"):
+            # 盘中 payload 的 events = 个股事件 + 指数事件（检测器口径），指数行
+            # 带 kind="index"，只能走下面的 cn_index 通道：这里按裸代码匹配
+            # cn_stock/cn_etf，同代码个股（000001 平安银行 vs 上证指数 000001）
+            # 会被串挂事件，随后唯一索引又把正确的那条去重掉
+            stock_events = [ev for ev in payload.get("events") or []
+                            if ev.get("kind") != "index"]
             emitted += self._ingest_events(
-                conn, run_id, ts, payload.get("events") or [], "cn_stock")
+                conn, run_id, ts, stock_events, "cn_stock")
             emitted += self._ingest_events(
                 conn, run_id, ts, payload.get("index_events") or [], "cn_index")
             if close:

@@ -714,9 +714,7 @@ def us_main(args, now, win, emit, no_write):
             sina = fetch_sina_us(items)
         except Exception as e:
             return emit("silent", f"us sina fetch failed: {e}")
-        if len(sina) < len(items):
-            return emit("silent", f"us sina incomplete: {len(sina)}/{len(items)}")
-        # trading-day freshness: Sina ET stamp must be today's US date
+        # trading-day freshness: the Sina ET stamp must be today's US date
         # (catches US holidays, when quotes freeze on the last trading day)
         stamps = {}
         for code, q in sina.items():
@@ -731,10 +729,17 @@ def us_main(args, now, win, emit, no_write):
                 continue
             stamps[code] = (mon, int(m.group(2)))
         et_md = (now_et.month, now_et.day)
-        if any(v != et_md for v in stamps.values()):
+        # 逐标的判新鲜度（与 A 股同口径）：停牌 / 行情冻结在上一个交易日的标的
+        # 单独跳过，不再一票否决；只有全部都不是今天的行情才整轮静默
+        fresh = {c: q for c, q in sina.items()
+                 if stamps.get(c) == et_md and q["price"] > 0}
+        if not fresh:
             return emit("silent", f"us quote ET stamp {stamps} != today {et_md} (holiday/stale)")
-        quotes = sina
-        source_note = f"us sina {len(sina)}/{len(items)}"
+        skipped = [s["code"] for s in items if s["code"] not in fresh]
+        quotes = fresh
+        source_note = f"us sina {len(fresh)}/{len(items)}"
+        if skipped:
+            source_note += f", skipped {len(skipped)} stale/suspended"
 
     events, rows = [], []
     for s in items:
@@ -877,7 +882,7 @@ def main():
     prune_days(recrossed, now.date())
 
     # --- get quotes ---
-    quotes, source_note = {}, ""
+    quotes, source_note, skipped = {}, "", []
     if args.snapshot:
         snap = json.load(open(args.snapshot, encoding="utf-8"))
         for code, q in snap.items():
@@ -891,24 +896,31 @@ def main():
             sina = fetch_sina(stocks)
         except Exception as e:
             return emit("silent", f"sina fetch failed: {e}")
-        if len(sina) < len(stocks):
-            return emit("silent", f"sina incomplete: {len(sina)}/{len(stocks)}")
-        # trading-day freshness: quotes must be stamped today
-        qdates = {q["quote_date"] for q in sina.values()}
-        if qdates != {today}:
-            return emit("silent", f"quote date {sorted(qdates)} != today {today} (holiday/stale)")
+        # 逐标的判新鲜度，不再一票否决：停牌 / 退市 / 漏报价的标的单独跳过
+        # （价格 0 或行情日不是今天），其余标的照常判定；只有全部都不是今天的
+        # 行情（节假日 / 数据源未更新）才整轮静默。旧实现任一标的缺报就让
+        # 整轮 silent，一个停牌股会拖垮所有标的的收盘确认。
+        fresh = {c: q for c, q in sina.items()
+                 if q["quote_date"] == today and q["price"] > 0}
+        if not fresh:
+            got = sorted({q["quote_date"] for q in sina.values()})
+            return emit("silent", f"quote date {got} != today {today} "
+                                  f"({len(sina)}/{len(stocks)} quotes; holiday/stale)")
+        skipped = [s["code"] for s in stocks if s["code"] not in fresh]
         em = {}
         try:
             em = fetch_em(stocks)
         except Exception:
             em = {}
-        for code, q in sina.items():
+        for code, q in fresh.items():
             e = em.get(code) or {}
             quotes[code] = {"price": q["price"], "prev_close": q.get("prev_close"),
                             "volume_ratio": e.get("volume_ratio"),
                             "em_price": e.get("price")}
-        source_note = (f"sina {len(sina)}/{len(stocks)}, "
+        source_note = (f"sina {len(fresh)}/{len(stocks)}, "
                        f"eastmoney {len(em)}/{len(stocks)}")
+        if skipped:
+            source_note += f", skipped {len(skipped)} stale/suspended"
 
     # --- index quotes (separate from stocks: failures here must not break stocks) ---
     indices, index_baseline_date = [], None
@@ -939,6 +951,7 @@ def main():
 
     events = []
     rows = []
+    held = set()      # 双源价差 ≥0.5% 被搁置的标的：本轮不结算、不评估止赢/加仓
     for s in stocks:
         code = s["code"]
         q = quotes.get(code)
@@ -973,6 +986,12 @@ def main():
             # intraday: keep baseline side as reference; do not flip on noise.
         else:  # close window: settle the day on close prices
             entry = st[code]
+            if not cross_ok:
+                # 双源价差 ≥0.5%：分不清哪一边是错的，今天不结算——状态保持上一轮，
+                # 止赢 / 加仓同样跳过（见下方 held 判断）；收盘窗口后续轮次两源
+                # 一致时再结算。东财整体不可达（em_price 缺失）时不搁置。
+                held.add(code)
+                continue
             if prev_side == "above" and side == "below":
                 day1 = bool(q.get("volume_ratio") and q["volume_ratio"] > 1.5
                             and s["weekly_macd"] == "dead_cross")
@@ -1020,6 +1039,8 @@ def main():
         for row in rows:
             code = row["code"]
             sig, note = None, None
+            if code in held:
+                continue
             try:
                 kl = fetch_daily_klines_cached(by_code[code]["secid"], now)
             except Exception:
@@ -1055,6 +1076,8 @@ def main():
         for row in rows:
             code = row["code"]
             entry = st[code]
+            if code in held:
+                continue
             if entry.get("add_confirm_sent") and row.get("side") == "above":
                 row["buy_signal"] = "recross_confirm"
                 row["buy_note"] = "站回年线3日确认"

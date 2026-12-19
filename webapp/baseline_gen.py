@@ -74,18 +74,56 @@ def _em_quote(secid):
         return None
 
 
-def _cn_quote_meta(secid):
-    """A股/指数 {name, price}：东财 ulist → 腾讯 qt → 雪球 quote。
-    东财被拒时 resolve() 仍能解析代码（否则新增自选直接失败）。"""
+_CN_XD_RE = re.compile(r"^(XD|XR|DR)")
+
+
+def cn_exdiv_label(name):
+    """行情接口给的名称是不是交易所的除权除息标签。除权除息日简称前加 XD/XR/DR、
+    为腾位置挤掉末字（"XD贵州茅"），新浪 / 腾讯 / 雪球 / 东财给的都一样，并且一直
+    挂到下一个交易日开盘；截在多字节字符中间时还会留下替换符。"""
+    name = str(name or "")
+    return bool(_CN_XD_RE.match(name)) or "\ufffd" in name
+
+
+def _xueqiu_quote(symbol):
+    """雪球 quote.json 的 data.quote（name / current / exchange …）；不可用返回 {}。"""
     try:
-        q = _em_quote(secid)
-        if q and q.get("name"):
-            return q
+        raw = _xueqiu_opener().open(urllib.request.Request(
+            "https://stock.xueqiu.com/v5/stock/quote.json?symbol="
+            + urllib.parse.quote(symbol), headers={"User-Agent": UA}),
+            timeout=10).read().decode("utf-8", "replace")
+        q = (json.loads(raw).get("data") or {}).get("quote") or {}
     except Exception:
-        pass
-    mkt, code = secid.split(".", 1)
-    tsym = ("sh" if mkt == "1" else
-            ("bj" if code.startswith(("8", "4", "9")) else "sz")) + code
+        return {}
+    return q if isinstance(q, dict) else {}
+
+
+def _xueqiu_short_name(symbol):
+    """雪球 F10 的证券简称；只有个股有（ETF / 指数 / 北交所代码返回空）。"""
+    try:
+        raw = _xueqiu_opener().open(urllib.request.Request(
+            "https://stock.xueqiu.com/v5/stock/f10/cn/company.json?symbol="
+            + urllib.parse.quote(symbol), headers={"User-Agent": UA}),
+            timeout=10).read().decode("utf-8", "replace")
+        c = (json.loads(raw).get("data") or {}).get("company") or {}
+    except Exception:
+        return ""
+    name = str(c.get("org_short_name_cn") or "").strip() if isinstance(c, dict) else ""
+    return "" if cn_exdiv_label(name) else name
+
+
+def clean_cn_name(symbol, label):
+    """把交易所的除权除息标签换成干净的证券简称（见 cn_exdiv_label）。
+    symbol 用雪球格式（SH600519）。换不到就原样返回：标签本身可识别，每周基线
+    重算会再试着修；直接去掉前缀会留下被挤掉末字的 "贵州茅"，反而认不出来。"""
+    label = str(label or "")
+    if not label or not cn_exdiv_label(label):
+        return label
+    return _xueqiu_short_name(symbol) or label
+
+
+def _cn_tencent_quote(tsym):
+    """腾讯 qt → {name, price}；不可用返回 None。"""
     try:
         raw = _fetch("https://qt.gtimg.cn/q=" + tsym,
                      {"User-Agent": UA}).decode("gbk", "replace")
@@ -95,17 +133,30 @@ def _cn_quote_meta(secid):
             return {"name": f[1], "price": _f(f[3])}
     except Exception:
         pass
+    return None
+
+
+def _cn_quote_meta(secid):
+    """A股/指数 {name, price}：东财 ulist → 腾讯 qt → 雪球 quote。
+    东财被拒时 resolve() 仍能解析代码（否则新增自选直接失败）。名称统一过一遍
+    clean_cn_name：除权除息日前后各家给的 "XD贵州茅" 不落库。"""
+    q = None
     try:
-        raw = _xueqiu_opener().open(urllib.request.Request(
-            "https://stock.xueqiu.com/v5/stock/quote.json?symbol="
-            + urllib.parse.quote(tsym.upper()), headers={"User-Agent": UA}),
-            timeout=10).read().decode("utf-8", "replace")
-        q = (json.loads(raw).get("data") or {}).get("quote") or {}
-        if q.get("name"):
-            return {"name": q["name"], "price": _f(q.get("current"))}
+        q = _em_quote(secid)
     except Exception:
         pass
-    return None
+    mkt, code = secid.split(".", 1)
+    tsym = ("sh" if mkt == "1" else
+            ("bj" if code.startswith(("8", "4", "9")) else "sz")) + code
+    if not (q and q.get("name")):
+        q = _cn_tencent_quote(tsym)
+    if not (q and q.get("name")):
+        xq = _xueqiu_quote(tsym.upper())
+        q = {"name": xq["name"], "price": _f(xq.get("current"))} if xq.get("name") else None
+    if not (q and q.get("name")):
+        return None
+    q["name"] = clean_cn_name(tsym.upper(), q["name"])
+    return q
 
 
 def _us_quote_meta(sym):
@@ -118,21 +169,17 @@ def _us_quote_meta(sym):
         f = m.group(1).split("~") if m else []
         if len(f) > 3 and f[1]:
             suffix = str(f[2] or "").upper()
-            prefix = "105" if suffix.endswith(".OQ") else "106"
+            # 腾讯代码后缀：.OQ = NASDAQ(105) / .N = NYSE(106) / .AM = NYSE American(107)
+            prefix = ("105" if suffix.endswith(".OQ") else
+                      "107" if suffix.endswith(".AM") else "106")
             return f[1], prefix
     except Exception:
         pass
-    try:
-        raw = _xueqiu_opener().open(urllib.request.Request(
-            "https://stock.xueqiu.com/v5/stock/quote.json?symbol="
-            + urllib.parse.quote(sym), headers={"User-Agent": UA}),
-            timeout=10).read().decode("utf-8", "replace")
-        q = (json.loads(raw).get("data") or {}).get("quote") or {}
-        if q.get("name"):
-            ex = str(q.get("exchange") or "").upper()
-            return q["name"], ("105" if "NASDAQ" in ex else "106")
-    except Exception:
-        pass
+    q = _xueqiu_quote(sym)
+    ex = str(q.get("exchange") or "").upper()
+    if q.get("name"):
+        return q["name"], ("107" if ("AMEX" in ex or "MKT" in ex) else
+                           "105" if "NASDAQ" in ex else "106")
     return None
 
 
@@ -251,12 +298,19 @@ def _zone(tzname, fallback_min):
     return _ZONES[tzname]
 
 
+def _is_cn_trading_day(d):
+    """A 股是否交易日（含内置法定休市日历）。review 依赖本模块，只能函数内反向取。"""
+    from . import review as review_mod
+    return review_mod.is_trading_day(d)
+
+
 def cn_market_open(now=None):
-    """A股交易时段（周一至五 09:25-11:35 / 12:55-15:10，含缓冲；不含节假日表）。
+    """A股交易时段（周一至五 09:25-11:35 / 12:55-15:10，含缓冲；法定休市日
+    按内置日历休市，日历未覆盖的年份按周末近似）。
     now 可传 aware datetime（任意时区）做测试。"""
     tz = _zone("Asia/Shanghai", 480)
     now = now.astimezone(tz) if now else datetime.now(tz)
-    if now.weekday() >= 5:
+    if now.weekday() >= 5 or not _is_cn_trading_day(now.date()):
         return False
     m = now.hour * 60 + now.minute
     return (565 <= m <= 695) or (775 <= m <= 910)
@@ -286,13 +340,29 @@ def _market_open_for(secid):
     return us_market_open() if _market_of(secid) == "us" else cn_market_open()
 
 
-def _session_date_for(secid):
-    """最近交易日（简化：周末回退周五；不含节假日）。用于分时快照的新鲜度判定。"""
-    tz = (_zone("America/New_York", -300) if _market_of(secid) == "us"
-          else _zone("Asia/Shanghai", 480))
-    d = datetime.now(tz).date()
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
+def _session_date_for(secid, now=None):
+    """行情「应当已经产生」的最近交易日：快照新鲜度判定 / 闭市回放的基准日。
+
+    开市后才算当天，否则回退上一交易日——闭市时行情源返回的正是上一场收盘
+    的日期；开盘前 / 周末 / 休市日如果仍按「今天」去比，库内快照永远对不上，
+    闭市回放失效、每次轮询都去打实时接口（美股每个交易日开盘前都有这个问题）。
+    A 股按内置日历判交易日、09:15（集合竞价）起算当天；美股按美东时钟、
+    09:30 起算当天，只按周末近似（无休市日历）。"""
+    if _market_of(secid) == "us":
+        tz = _zone("America/New_York", -300)
+        now = now.astimezone(tz) if now else datetime.now(tz)
+        d = now.date()
+        if now.weekday() >= 5 or (now.hour, now.minute) < (9, 30):
+            d -= timedelta(days=1)
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        return d.strftime("%Y-%m-%d")
+    tz = _zone("Asia/Shanghai", 480)
+    now = now.astimezone(tz) if now else datetime.now(tz)
+    d = now.date()
+    if not _is_cn_trading_day(d) or (now.hour, now.minute) < (9, 15):
+        from . import review as review_mod
+        d = review_mod.prev_trading_day(d)
     return d.strftime("%Y-%m-%d")
 
 
@@ -399,6 +469,16 @@ def tencent_symbol_for(market, code, secid, sina_code):
         sfx = {"105": ".OQ", "106": ".N", "107": ".N"}.get(mkt)
         # 腾讯对 NYSE/AMEX 只有单根历史，不可用
         return ("us" + code + sfx) if mkt == "105" else None
+    return None
+
+
+def stooq_symbol_for(market, code):
+    """该标的在 stooq 源的日K代码；None = stooq 不覆盖（A股等）。"""
+    if market == "us_index":
+        return {"DJI": "^dji", "SPX": "^spx", "SOX": "^sox"}.get(
+            str(code).upper())
+    if market == "us_stock":
+        return str(code).lower() + ".us"
     return None
 
 
@@ -725,8 +805,18 @@ def build_instrument(market, code):
         tsym = tencent_symbol_for(market, ident["code"], ident["secid"], ident["sina_code"])
         if tsym:
             chain.append(("tencent", tsym))
-        chain.append(("xueqiu", ident["code"]))
-        chain.append(("yahoo", ident["code"]))
+        if market.startswith("cn_"):
+            # 雪球要 SH/SZ 前缀、雅虎要 .SS/.SZ 后缀；裸代码（600000）两家都
+            # 解析不了，这两级回退原先永远不通
+            xsym = xueqiu_intraday_symbol(ident["secid"])
+            if xsym:
+                chain.append(("xueqiu", xsym))
+            ysuf = {"1": ".SS", "0": ".SZ"}.get(ident["secid"].split(".", 1)[0])
+            if ysuf:
+                chain.append(("yahoo", ident["code"] + ysuf))
+        else:
+            chain.append(("xueqiu", ident["code"]))
+            chain.append(("yahoo", ident["code"]))
 
     base, used = None, None
     for kind, arg in chain:
@@ -772,6 +862,19 @@ _KLINE_STALE = 86400    # 日K旧值可供应一整天（跨数据源中断保�
 _NEG_TTL = 60           # 全源失败的负缓存：快速失败，不在请求路径重演超时链
 _REFRESHING = set()
 _REFRESH_LOCK = threading.Lock()
+
+_KEY_LOCKS = {}
+_KEY_LOCKS_GUARD = threading.Lock()
+
+
+def keyed_lock(key):
+    """进程内按 key 一把锁：同一个 key 的耗时采集（复盘快照 / ETF 资金）同一
+    时刻只跑一个线程，其余请求等锁后直接复用结果，不再各打一遍数据源。"""
+    with _KEY_LOCKS_GUARD:
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = _KEY_LOCKS[key] = threading.Lock()
+        return lock
 
 
 def _refresh_async(cache, key, fn, args=(), keep_stale=False):

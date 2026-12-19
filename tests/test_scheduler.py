@@ -115,6 +115,86 @@ def test_tick_skips_outside_window(monkeypatch):
     assert out["status"] == "skipped"
 
 
+def test_tick_skips_cn_windows_on_statutory_holiday(monkeypatch):
+    """法定休市日多在周一至周五：window_of 只认周末，照样返回 intraday / close。
+    当日没有行情，不该每 5 分钟空跑一轮（全量行情 + 子进程）。"""
+    s = Scheduler()
+    monkeypatch.setattr(scheduler, "_load_detector",
+                        lambda: type("D", (), {"window_of": staticmethod(lambda n: "close")}))
+    monkeypatch.setattr(s, "_tick_locked",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("休市日不该跑检测器")))
+    holiday = datetime(2026, 10, 5, 15, 10, tzinfo=scheduler.TZ)   # 国庆休市（周一）
+    monkeypatch.setattr(scheduler, "datetime",
+                        type("F", (datetime,), {"now": classmethod(
+                            lambda cls, tz=None: holiday)}))
+    out = s.tick()
+    assert out["status"] == "skipped"
+    assert out["reason"] == "cn market closed (holiday)"
+
+    # 手动「立即检测」照常执行
+    ran = []
+    monkeypatch.setattr(s, "_tick_locked",
+                        lambda *a, **k: ran.append(a[1]) or {"status": "ok"})
+    assert s.tick(force=True)["status"] == "ok"
+    assert ran == ["close"]
+
+    # 当晚美股窗口照常（A 股休市不影响美股）
+    monkeypatch.setattr(scheduler, "datetime",
+                        type("F", (datetime,), {"now": classmethod(
+                            lambda cls, tz=None: holiday.replace(hour=22, minute=30))}))
+    monkeypatch.setattr(scheduler, "_load_detector",
+                        lambda: type("D", (), {"window_of": staticmethod(lambda n: "us_intraday")}))
+    assert s.tick()["status"] == "ok"
+    assert ran == ["close", "us_intraday"]
+
+
+def test_weekly_refresh_repairs_truncated_names(conn, monkeypatch):
+    """名称只在添加那一刻落库：除权除息日前后加的自选会一直显示交易所标签
+    "XD贵州茅"。每周基线重算顺手把自选与同名持仓换成干净的证券简称；
+    名字本来就干净的不动。"""
+    uid = _add_user(conn)
+    bad = _add_instrument(conn, uid, code="600519", sina="sh600519", secid="1.600519")
+    good = _add_instrument(conn, uid, code="600000", sina="sh600000", secid="1.600000")
+    conn.execute("UPDATE instruments SET name='XD贵州茅' WHERE id=?", (bad,))
+    conn.execute("UPDATE instruments SET name='浦发银行' WHERE id=?", (good,))
+    conn.execute(
+        "INSERT INTO review_holdings (user_id, market, code, name, sina_code, "
+        "secid, cost, shares, stop_loss, take_profit, thesis, note, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (uid, "cn_stock", "600519", "XD贵州茅", "sh600519", "1.600519",
+         10.0, 100, 9.0, 12.0, "", "", "2026-01-01T00:00:00"))
+    conn.commit()
+    names = {"600519": "贵州茅台", "600000": "浦发银行"}
+
+    def fake_build(market, code):
+        return {"name": names[code], "ma250": 10.0, "ma250_asof": "2026-12-19",
+                "weekly_macd": "alive", "last_price": 10.0, "bars": 300}
+
+    monkeypatch.setattr(scheduler.baseline_gen, "build_instrument", fake_build)
+    Scheduler()._weekly_refresh(
+        conn, datetime(2026, 12, 19, 7, 0, tzinfo=scheduler.TZ))
+    conn.commit()
+
+    def inst_name(iid):
+        return conn.execute("SELECT name FROM instruments WHERE id=?",
+                            (iid,)).fetchone()["name"]
+
+    assert inst_name(bad) == "贵州茅台"
+    assert inst_name(good) == "浦发银行"
+    assert conn.execute("SELECT name FROM review_holdings WHERE user_id=?",
+                        (uid,)).fetchone()["name"] == "贵州茅台"
+
+    # 解析到的名字本身还是脏的（雪球也不可用）：保持原样，不拿脏名覆盖
+    names["600519"] = "XR贵州茅"
+    conn.execute("UPDATE instruments SET name='XD贵州茅' WHERE id=?", (bad,))
+    conn.commit()
+    Scheduler()._weekly_refresh(
+        conn, datetime(2026, 12, 19, 7, 0, tzinfo=scheduler.TZ))
+    conn.commit()
+    assert inst_name(bad) == "XD贵州茅"
+
+
 def test_send_mail_digests_uses_own_conn(conn, monkeypatch):
     """邮件摘要在 _run_lock 之外发送：函数自己建连接读邮箱。"""
     uid = _add_user(conn, "mailuser")
@@ -399,6 +479,39 @@ def test_postclose_refresh_archives_holdings_pnl(conn, monkeypatch):
     tz = scheduler.TZ
     s._tick_postclose(datetime(2026, 12, 18, 16, 2, tzinfo=tz))
     assert calls == [date(2026, 12, 18)]
+
+
+def test_ingest_intraday_index_event_not_misattributed_to_same_code_stock(conn):
+    """盘中 payload 的 events 含指数事件：不能按裸代码串挂到同代码个股。
+
+    000001 既是上证指数（cn_index）也是平安银行（cn_stock）。旧实现把指数事件
+    先写到了平安银行上，随后唯一索引又把上证指数那条去重掉。"""
+    uid = _add_user(conn)
+    iid_stock = _add_instrument(conn, uid, market="cn_stock", code="000001",
+                                sina="sz000001", secid="0.000001")
+    iid_idx = _add_instrument(conn, uid, market="cn_index", code="000001",
+                              sina="sh000001", secid="1.000001")
+    run_id = conn.execute(
+        "INSERT INTO runs (ts, window, decision, reason) VALUES (?,?,?,?)",
+        ("2026-12-16T10:00:00+08:00", "intraday", "wake", "x")).lastrowid
+    conn.commit()
+    idx_ev = {"type": "index_intraday_warning", "code": "000001",
+              "name": "上证指数", "kind": "index", "price": 3590.0,
+              "ma250": 3600.0, "dist_pct": -0.28, "day_change_pct": -1.2,
+              "side": "below"}
+    stk_ev = {"type": "intraday_warning", "code": "000001", "name": "平安银行",
+              "price": 11.0, "ma250": 11.5, "dist_pct": -4.3,
+              "day_change_pct": -0.5, "side": "below"}
+    # 检测器盘中口径："events" = 个股 + 指数，"index_events" 单列
+    payload = {"kind": "intraday", "date": "2026-12-16",
+               "events": [stk_ev, idx_ev], "index_events": [idx_ev]}
+    Scheduler()._ingest(conn, run_id, "2026-12-16T10:00:00+08:00", payload)
+    conn.commit()
+    rows = {(r["event_type"], r["instrument_id"], r["market"])
+            for r in conn.execute(
+                "SELECT event_type, instrument_id, market FROM events")}
+    assert rows == {("intraday_warning", iid_stock, "cn_stock"),
+                    ("index_intraday_warning", iid_idx, "cn_index")}
 
 
 def test_apply_rows_and_events_cover_cn_etf(conn, monkeypatch, tmp_path):

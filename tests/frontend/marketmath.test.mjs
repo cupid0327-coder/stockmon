@@ -1,28 +1,14 @@
-/* 前端纯函数测试：从 webapp/static/app.js 抽取 /* == marketmath == *​/ 标记
-   区间（时段判定 / 分时轴 / 对称带宽），在 node:vm 里求值后断言。
+/* 前端纯函数测试：从 webapp/static/app.js 的标记区间抽取纯函数（本文件是
+   marketmath 区间：时段判定 / 分时轴 / 对称带宽），在 node:vm 里求值后断言。
    运行：node --test "tests/frontend/*.test.mjs" */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import vm from "node:vm";
+import { loadRegion, plain } from "./region.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const APP = join(here, "..", "..", "webapp", "static", "app.js");
-
-function loadMarketMath() {
-  const src = readFileSync(APP, "utf8");
-  const start = src.indexOf("/* == marketmath == */");
-  const end = src.indexOf("/* == /marketmath == */");
-  assert.ok(start >= 0 && end > start, "app.js 缺少 marketmath 标记区间");
-  const body = src.slice(start, end) +
-    "\n;({ marketPulse, clockIn, slotOf, slotTime, priceBand, niceStep, " +
-    "sessionAxis, axisLabels });";
-  return vm.runInNewContext(body, {});
-}
-
-const M = loadMarketMath();
+const M = loadRegion("marketmath", [
+  "marketPulse", "clockIn", "slotOf", "slotTime", "priceBand", "niceStep",
+  "sessionAxis", "axisLabels",
+]);
 
 /* 2026-11-01 起美国东部为 EST（UTC-5），北京 = UTC+8 */
 const at = iso => new Date(iso);
@@ -88,8 +74,7 @@ test("slotTime / axisLabels", () => {
   assert.equal(M.slotTime(900), "15:00");
   assert.equal(M.slotTime(1200), "20:00");
   const labels = M.axisLabels(M.sessionAxis("cn_stock").sess);
-  // vm 里造的对象原型不同，deepStrictEqual 会因跨 realm 失败：展开成当前 realm 的普通对象
-  assert.deepEqual({ ...labels },
+  assert.deepEqual(plain(labels),
                    { left: "09:30", mid: "11:30/13:00", right: "15:00" });
 });
 

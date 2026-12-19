@@ -9,7 +9,7 @@ A 股 / 美股长线风控 + 短线择时的自动监控站点。**全链路确�
 ### 长线纪律（收盘轮确认，防风控失控）
 - **年线破位四条件**：收盘跌破 MA250 + 量比 > 1.5 + 周线 MACD 死叉 → 破位第 1 天；连续 3 个收盘日站不回 → **有效破位**（减仓警示）
 - **止赢三类**：放量滞涨 / 周线顶背离 / 跌破 10 日线（卖出提示）
-- 盘中只预警不确认；双源价格互验（偏差 ≥0.5% 搁置结论）；节假日自动静默
+- 盘中只预警不确认；**双源价格互验**：收盘轮里新浪与东财收盘价偏差 ≥0.5% 的标的当日搁置不结算，后续轮次两源一致再结算（东财整体不可达时不搁置）；节假日自动静默；单个标的停牌 / 漏报只跳过该标的，全部不是当日行情才整轮静默
 
 ### 加仓信号（收盘轮判定，买入提示）
 - **站回年线 3 日确认**（与有效破位镜像）/ **回踩年线缩量企稳** / **放量突破 60 日新高**
@@ -63,18 +63,19 @@ python -m uvicorn webapp.app:app --host 127.0.0.1 --port 8100
 ```
 
 - Windows 需 `pip install tzdata`；Linux 自带
-- 添加自选：A 股输代码（600000 / 002008），指数从目录点选（含上证 B 股、北证 50），美股输代码（NVDA），美股指数（DJI / IXIC / SPX / SOX）
+- 添加自选：A 股输代码（600000 / 002008），指数从目录点选（含上证 B 股、北证 50），美股输代码（NVDA），美股指数（DJI / IXIC / SPX / SOX）。名称解析 东财 → 腾讯 → 雪球；行情接口在除权除息日前后给的是交易所标签（如「XD贵州茅」），落库前换成雪球 F10 的证券简称
 - 添加时自动拉取日K计算 MA250 与周线 MACD；盘中分时图自动启用
+- A 股法定休市日不跑检测器（按内置交易日历跳过盘中 / 收盘窗口），美股窗口与手动「立即检测」不受影响
 
 ## 测试
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q                        # 后端：行情键 / 状态机 / 调度 / 认证 / 接口契约
-node --test "tests/frontend/*.test.mjs"    # 前端：时段判定 / 分时轴 / 对称带宽（纯函数）
+python -m pytest -q                        # 后端：行情键 / 状态机 / 调度 / 认证 / 接口契约 / 检测器主流程
+node --test "tests/frontend/*.test.mjs"    # 前端：时段判定 / 分时轴 / 对称带宽 / 状态徽章 / 二次确认与持仓表单（纯函数）
 ```
 
-后端用例把 `STOCKMON_DATA_DIR` 指向临时目录，不会碰 `webapp/data`；前端用例从 `webapp/static/app.js` 的 `/* == marketmath == */` 标记区间抽取求值，保持无构建步骤。两套用例都不发真实网络请求（数据源在用例里被替换）。
+后端用例把 `STOCKMON_DATA_DIR` 指向临时目录，不会碰 `webapp/data`；前端用例从 `webapp/static/app.js` 的标记区间（`/* == marketmath == */`、`badge`、`formtools`）抽取求值（加载器在 `tests/frontend/region.mjs`），保持无构建步骤。两套用例都不发真实网络请求（数据源在用例里被替换）。需要看时间的后端用例用 `cn_clock` fixture 冻结北京时间（`tests/conftest.py`），不依赖跑测试的真实时刻——否则周末 / 开盘前跑会红。
 
 ## 监控范围与数据源
 
@@ -97,6 +98,7 @@ node --test "tests/frontend/*.test.mjs"    # 前端：时段判定 / 分时轴 /
 | `STOCKMON_REVIEW_REFRESH_SPAN` | `30` | 复盘自动刷新窗口（分钟，午间/盘后共用），期间有降级则每轮重试 |
 | `STOCKMON_INTRADAY_REFRESH` | `60` | 盘中分时图前端刷新间隔（秒） |
 | `STOCKMON_REGISTRATION_OPEN` | `1` | 设为 `0` 关闭注册 |
+| `STOCKMON_COOKIE_SECURE` | `0` | 设为 `1` 给会话 Cookie 加 `Secure`（HTTPS 部署必开） |
 | `STOCKMON_SMTP_*` | 空 | 邮件通知（HOST/PORT/USER/PASS/MAIL_FROM/TLS），详见 `webapp/README.md` |
 | `BREAKDOWN_BASELINE_DIR` / `BREAKDOWN_STATE_PATH` | data 目录 | 检测器路径覆盖（自动设置） |
 

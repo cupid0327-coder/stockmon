@@ -4,7 +4,6 @@ Run:  uvicorn webapp.app:app --host 127.0.0.1 --port 8100   (single worker!)
 """
 import concurrent.futures
 import logging
-import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -113,8 +112,9 @@ def _ensure_watchlist_for_holding(conn, user_id, market, code):
     except Exception as e:
         return False, f"行情数据源请求失败：{e}"
     if not b.get("ma250"):
-        # 没有年线的标的不进自选：检测器按 price/ma250 判定，ma250 为空会让
-        # 整轮检测报错；年线数据源恢复后再手动添加或重启补齐即可
+        # 兜底：没有年线的标的先不进自选。build_instrument 在日K不足 250 根时
+        # 直接抛 BaselineError，正常到不了这里；真到了就留给周六基线重算 /
+        # 下次启动补齐（检测器 generate_baseline_files 会跳过空年线，不影响其它标的）
         return False, "年线基线暂不可用（日K数据源均失败），稍后再试"
     return _insert_watchlist_row(conn, user_id, market, b)
 
@@ -192,7 +192,29 @@ def set_session_cookie(response: Response, token: str):
     response.set_cookie(
         config.SESSION_COOKIE, token,
         max_age=config.SESSION_TTL_DAYS * 86400,
-        httponly=True, samesite="lax", secure=False)  # nginx+TLS 终结时可手动改 True
+        httponly=True, samesite="lax",
+        # HTTPS 部署用 STOCKMON_COOKIE_SECURE=1 打开；默认关是为了本地 http 调试
+        secure=config.COOKIE_SECURE)
+
+
+# 测试邮件限频：登录用户也不能无限触发发信（每个用户 60 秒一封）
+_TEST_MAIL_COOLDOWN = 60.0
+_TEST_MAIL_LOCK = threading.Lock()
+_TEST_MAIL_SENT = {}          # user_id -> time.monotonic()
+
+
+def _allow_test_mail(user_id) -> bool:
+    with _TEST_MAIL_LOCK:
+        now = time.monotonic()
+        last = _TEST_MAIL_SENT.get(user_id)
+        if last is not None and now - last < _TEST_MAIL_COOLDOWN:
+            return False
+        if len(_TEST_MAIL_SENT) > 4096:
+            for k, v in list(_TEST_MAIL_SENT.items()):
+                if now - v >= _TEST_MAIL_COOLDOWN:
+                    del _TEST_MAIL_SENT[k]
+        _TEST_MAIL_SENT[user_id] = now
+        return True
 
 
 # ---------- auth ----------
@@ -270,6 +292,8 @@ def test_email(user=Depends(current_user), conn=Depends(get_conn)):
     email = (row["email"] or "").strip() if row else None
     if not email:
         raise HTTPException(400, "请先设置通知邮箱")
+    if not _allow_test_mail(user["id"]):
+        raise HTTPException(429, "测试邮件发送过于频繁，请 1 分钟后再试")
     try:
         mailer.send_mail(
             email, "STOCKMON 测试邮件",
@@ -352,6 +376,8 @@ def admin_mail_test(admin=Depends(admin_user), conn=Depends(get_conn)):
     email = (row["email"] or "").strip() if row else None
     if not email:
         raise HTTPException(400, "请先在「账号设置」里设置你的通知邮箱")
+    if not _allow_test_mail(admin["id"]):
+        raise HTTPException(429, "测试邮件发送过于频繁，请 1 分钟后再试")
     try:
         mailer.send_mail(email, "STOCKMON SMTP 测试",
                          "SMTP 配置测试成功——信号触发时提醒将发送到此邮箱。")
@@ -374,7 +400,7 @@ def logout(request: Request, conn=Depends(get_conn)):
 def me(user=Depends(current_user)):
     return {"id": user["id"], "username": user["username"],
             "role": user["role"], "email": user["email"],
-            "created_at": user["created_at"],
+            "created_at": review_mod.iso_utc(user["created_at"]),
             "intraday_refresh_secs": config.INTRADAY_REFRESH_SECS}
 
 
@@ -385,7 +411,9 @@ def admin_users(_=Depends(admin_user), conn=Depends(get_conn)):
     rows = conn.execute(
         "SELECT id, username, role, approved, created_at FROM users "
         "ORDER BY approved ASC, id ASC").fetchall()
-    return {"users": [dict(r) for r in rows]}
+    # created_at 是 UTC 裸时间：补上时区，前端才不会当成浏览器本地时间显示
+    return {"users": [{**dict(r), "created_at": review_mod.iso_utc(r["created_at"])}
+                      for r in rows]}
 
 
 @app.post("/api/admin/users/{user_id}/approve")
@@ -468,7 +496,7 @@ def list_instruments(user=Depends(current_user), conn=Depends(get_conn)):
         "AND h.market = i.market AND h.code = i.code "
         "WHERE i.user_id = ? ORDER BY i.market, i.code",
         (user["id"],)).fetchall()
-    return {"items": [dict(r) for r in rows]}
+    return {"items": [_instrument_out(r) for r in rows]}
 
 
 @app.post("/api/instruments")
@@ -493,7 +521,7 @@ def add_instrument(body: InstrumentBody, user=Depends(current_user),
         raise HTTPException(409, "该标的已在你的自选中")
     row = conn.execute("SELECT * FROM instruments WHERE id = ?",
                        (cur.lastrowid,)).fetchone()
-    return {"ok": True, "item": dict(row),
+    return {"ok": True, "item": _instrument_out(row),
             "computed": {"ma250": b["ma250"], "weekly_macd": b["weekly_macd"],
                          "price": b["last_price"], "bars": b["bars"]}}
 
@@ -573,9 +601,7 @@ def backdrop(user=Depends(current_user), conn=Depends(get_conn)):
                 r["code"], r["secid"], r["sina_code"])
             tsym = baseline_gen.tencent_symbol_for(r["market"], r["code"],
                                                    r["secid"], r["sina_code"])
-            ssym = {"DJI": "^dji", "SPX": "^spx", "SOX": "^sox"}.get(
-                r["code"].upper()) if r["market"] == "us_index" else (
-                r["code"].lower() + ".us") if r["market"] == "us_stock" else None
+            ssym = baseline_gen.stooq_symbol_for(r["market"], r["code"])
             data = baseline_gen.daily_closes(secid, sina_code=sina,
                                              proxy_secid=proxy, tencent_symbol=tsym,
                                              stooq_symbol=ssym)
@@ -585,7 +611,7 @@ def backdrop(user=Depends(current_user), conn=Depends(get_conn)):
             lo, hi = min(closes), max(closes)
             span = (hi - lo) or 1.0
             entry = {"code": r["code"], "name": r["name"],
-                     "market": r["market"],
+                     "market": r["market"], "sina_code": r["sina_code"],
                      "ret": round(closes[-1] / closes[0] - 1, 4),
                      "series": [round((c - lo) / span, 4) for c in closes],
                      "intraday": None}
@@ -671,7 +697,8 @@ def dashboard(fast: int = 0, user=Depends(current_user), conn=Depends(get_conn))
                 if live.get("day_change_pct") is not None:
                     d["day_change_pct"] = live["day_change_pct"]
     return {"groups": groups,
-            "generated_at": datetime.now().isoformat(timespec="seconds")}
+            # 带时区的时间戳：部署机系统时区可能是 UTC，裸时间会被前端当成浏览器本地时间
+            "generated_at": review_mod.cn_now().isoformat(timespec="seconds")}
 
 
 @app.get("/api/events")
@@ -833,6 +860,14 @@ def _own_instrument(conn, instrument_id, user_id):
     return row
 
 
+def _instrument_out(row):
+    """自选行接口输出：created_at 是 SQLite datetime('now') 的 UTC 裸时间，
+    补上时区再给前端（否则 new Date 会当成浏览器本地时间，差 8 小时）。"""
+    d = dict(row)
+    d["created_at"] = review_mod.iso_utc(d.get("created_at"))
+    return d
+
+
 @app.get("/api/instruments/{instrument_id}")
 def instrument_detail(instrument_id: int, user=Depends(current_user),
                       conn=Depends(get_conn)):
@@ -844,7 +879,7 @@ def instrument_detail(instrument_id: int, user=Depends(current_user),
         "SELECT id, ts, event_type, name, code, price, ma250, dist_pct, "
         "day_change_pct, volume_ratio, note FROM events WHERE instrument_id = ? "
         "ORDER BY ts DESC, id DESC LIMIT 100", (instrument_id,)).fetchall()
-    return {"item": dict(row), "status": dict(status) if status else None,
+    return {"item": _instrument_out(row), "status": dict(status) if status else None,
             "events": [dict(e) for e in events],
             "live_st": _live_short_term(row)}
 
@@ -857,9 +892,7 @@ def instrument_kline(instrument_id: int, user=Depends(current_user),
         row["code"], row["secid"], row["sina_code"])
     tsym = baseline_gen.tencent_symbol_for(row["market"], row["code"],
                                            row["secid"], row["sina_code"])
-    ssym = {"DJI": "^dji", "SPX": "^spx", "SOX": "^sox"}.get(
-        row["code"].upper()) if row["market"] == "us_index" else (
-        row["code"].lower() + ".us") if row["market"] == "us_stock" else None
+    ssym = baseline_gen.stooq_symbol_for(row["market"], row["code"])
     try:
         data = baseline_gen.daily_closes(secid, sina_code=sina,
                                          proxy_secid=proxy, tencent_symbol=tsym,

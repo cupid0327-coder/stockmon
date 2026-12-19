@@ -19,6 +19,7 @@
 import json
 import logging
 import re
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -55,6 +56,7 @@ US_INDICES = [
 ]
 
 _SNAPSHOT_TTL = 600      # 当日快照 10 分钟内不重复拉取
+_DEGRADED_TTL = 60       # 有缺项的降级快照只缓存 1 分钟，数据源恢复后尽快补齐
 _SNAP_KEEP = 60          # 历史快照最多保留条数（清理用）
 
 
@@ -95,6 +97,48 @@ def _text(raw):
 
 def cn_now():
     return datetime.now(CN_TZ)
+
+
+def to_beijing(raw):
+    """库内时间戳 → aware 北京时间；解析失败返回 None。
+
+    旧数据不带时区（写入时的服务器本地时间，部署机为 UTC），按系统时区还原；
+    新写入的时间戳一律自带 +08:00。
+    """
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.astimezone()
+    return ts.astimezone(CN_TZ)
+
+
+def iso_beijing(raw):
+    """库内时间戳 → 带 +08:00 的 ISO 串（接口输出用，前端 new Date 可直接解析）；
+    解析失败原样返回。"""
+    ts = to_beijing(raw)
+    return ts.isoformat(timespec="seconds") if ts else raw
+
+
+def iso_utc(raw):
+    """库内 UTC 裸时间 → 带 +08:00 的 ISO 串。
+
+    与 to_beijing 的区别：这类字段（users.created_at / sessions.* / SQLite
+    datetime('now') 写入的 instruments.created_at 等）从来都是 UTC，与部署机
+    时区无关，不能按「服务器本地时间」还原。解析失败原样返回。
+    """
+    if not raw:
+        return raw
+    try:
+        ts = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return raw
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(CN_TZ).isoformat(timespec="seconds")
 
 
 # A 股休市日（工作日但不开市；周末本来就不开市，不在此列）。
@@ -1071,55 +1115,78 @@ def collect_auto(conn, d):
     }
 
 
+def _snapshot_row(conn, ds):
+    return conn.execute(
+        "SELECT payload_json, created_at FROM review_snapshots WHERE date = ?",
+        (ds,)).fetchone()
+
+
+def _snapshot_payload(row):
+    if not row:
+        return None
+    try:
+        return json.loads(row["payload_json"])
+    except Exception:
+        return None
+
+
+def _snapshot_fresh(row, cached):
+    """快照是否仍在有效期内：完整快照 10 分钟，有缺项的降级快照 1 分钟。"""
+    ts = to_beijing(row["created_at"]) if row else None
+    if ts is None or cached is None:
+        return False
+    ttl = _DEGRADED_TTL if cached.get("notes") else _SNAPSHOT_TTL
+    return 0 <= (cn_now() - ts).total_seconds() < ttl
+
+
+# date-iso -> time.monotonic()：最近一次采集完成的时刻（只在持有该日采集锁时读写）
+_SNAP_DONE = {}
+
+
 def get_auto(conn, d, force=False):
     """读取/刷新某交易日自动数据快照 → (auto, cached)。
 
     「今天」= display_date()：交易日开盘后就是当天（盘中也能看当日实时数据），
     开盘前/周末/休市日则是上一交易日（其盘后快照可读、必要时可重采）。
+    当日快照同一时刻只由一个线程采集（多标签页/多用户同时打开、或页面请求
+    撞上调度器留档），其余请求等锁后直接吃结果。
     """
     today = display_date()
     if d > today:
         raise ValueError("不能复盘未来日期")
-    row = conn.execute(
-        "SELECT payload_json, created_at FROM review_snapshots WHERE date = ?",
-        (_iso(d),)).fetchone()
-    cached = None
-    if row:
-        try:
-            cached = json.loads(row["payload_json"])
-        except Exception:
-            cached = None
+    ds = _iso(d)
     if d < today:
+        cached = _snapshot_payload(_snapshot_row(conn, ds))
         if not cached:
             raise LookupError("该日期暂无复盘快照")
         return cached, True
-    if cached and not force:
-        try:
-            ts = datetime.fromisoformat(row["created_at"])
-            # 有缺项的降级快照只缓存 1 分钟，数据源恢复后尽快补齐
-            ttl = 60 if cached.get("notes") else _SNAPSHOT_TTL
-            if (datetime.now() - ts).total_seconds() < ttl:
+    asked = time.monotonic()
+    with baseline_gen.keyed_lock("review:" + ds):
+        row = _snapshot_row(conn, ds)
+        cached = _snapshot_payload(row)
+        # 等锁期间别的线程刚采完：那次采集发生在本次请求之后，对 force 也算满足
+        reused = _SNAP_DONE.get(ds, -1.0) >= asked
+        if not reused and (force or not _snapshot_fresh(row, cached)):
+            auto = collect_auto(conn, d)
+            if not (auto.get("step1") or {}).get("indices") and cached:
+                # 本次刷新全部失败（断网等）：保留旧快照比覆盖成空更好
                 return cached, True
-        except Exception:
-            pass
-    auto = collect_auto(conn, d)
-    if not (auto.get("step1") or {}).get("indices") and cached:
-        # 本次刷新全部失败（断网等）：保留旧快照比覆盖成空更好
+            conn.execute(
+                "INSERT OR REPLACE INTO review_snapshots (date, payload_json, created_at) "
+                "VALUES (?,?,?)",
+                (ds, json.dumps(auto, ensure_ascii=False),
+                 cn_now().isoformat(timespec="seconds")))
+            try:
+                conn.execute(
+                    "DELETE FROM review_snapshots WHERE date NOT IN ("
+                    "SELECT date FROM review_snapshots ORDER BY date DESC LIMIT ?)",
+                    (_SNAP_KEEP,))
+            except Exception:
+                pass
+            conn.commit()
+            _SNAP_DONE[ds] = time.monotonic()
+            return auto, False
         return cached, True
-    conn.execute(
-        "INSERT OR REPLACE INTO review_snapshots (date, payload_json, created_at) "
-        "VALUES (?,?,?)",
-        (_iso(d), json.dumps(auto, ensure_ascii=False),
-         datetime.now().isoformat(timespec="seconds")))
-    try:
-        conn.execute(
-            "DELETE FROM review_snapshots WHERE date NOT IN ("
-            "SELECT date FROM review_snapshots ORDER BY date DESC LIMIT ?)",
-            (_SNAP_KEEP,))
-    except Exception:
-        pass
-    conn.commit()
-    return auto, False
 
 
 # ---------------------------------------------------------------- holdings
@@ -1369,13 +1436,11 @@ def archive_pnl(conn, user_id, d, holdings=None, min_interval=0):
         prev = conn.execute(
             "SELECT updated_at FROM review_pnl_daily WHERE user_id = ? AND date = ?",
             (user_id, _iso(d))).fetchone()
-        if prev and prev["updated_at"]:
-            try:
-                age = (datetime.now() - datetime.fromisoformat(prev["updated_at"])).total_seconds()
-                if 0 <= age < min_interval:
-                    return None
-            except Exception:
-                pass
+        ts = to_beijing(prev["updated_at"]) if prev else None
+        if ts is not None:
+            age = (cn_now() - ts).total_seconds()
+            if 0 <= age < min_interval:
+                return None
     s = holdings_summary(holdings)
     conn.execute(
         "INSERT INTO review_pnl_daily (user_id, date, market_value, cost_value, "
@@ -1387,7 +1452,7 @@ def archive_pnl(conn, user_id, d, holdings=None, min_interval=0):
         (user_id, _iso(d), s["market_value"], s["cost_value"],
          s["today_pnl"], s["total_pnl"],
          json.dumps(_pnl_detail(holdings), ensure_ascii=False),
-         datetime.now().isoformat(timespec="seconds")))
+         cn_now().isoformat(timespec="seconds")))
     conn.commit()
     return s
 
@@ -1527,6 +1592,7 @@ def pnl_history(conn, user_id, days=30, end=None):
         except Exception:
             detail = []
         it["detail"] = detail if isinstance(detail, list) else []
+        it["updated_at"] = iso_beijing(it.get("updated_at"))
         items.append(it)
     return {"start": _iso(start), "end": _iso(end), "days": days,
             "count": len(items), "items": items}
@@ -1686,7 +1752,7 @@ def list_history(conn, user_id, limit=30):
         except Exception:
             pass
         out.append({
-            "date": r["date"], "created_at": r["created_at"],
+            "date": r["date"], "created_at": iso_beijing(r["created_at"]),
             "market_grade": g,
             "sentiment_score": (t or {}).get("score"),
             "sentiment_label": (t or {}).get("label"),

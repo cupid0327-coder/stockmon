@@ -181,6 +181,90 @@ def test_timeline_buckets_and_direction():
 
 # ---------------------------------------------------------------- collect / read
 
+@pytest.fixture(autouse=True)
+def _fixed_clock(cn_clock):
+    """全文件冻结在周三 2026-12-16 盘中 10:00：定稿判定与默认显示日不再依赖
+    跑测试的真实时刻（旧实现在周末 / 开盘前每次请求都重采，用例必挂）。
+    传入显式 now 的用例不受影响。"""
+    cn_clock(datetime(2026, 12, 16, 10, 0, tzinfo=review.CN_TZ))
+
+
+def test_is_final_past_session_is_final_and_uses_beijing_clock():
+    d = date(2026, 12, 18)                          # 周五
+    sat = datetime(2026, 12, 19, 12, 0)             # 周六中午（北京 wall clock）
+    # 周末回看周五：收盘后采到的完整快照即定稿，不能每次请求都重采
+    assert etf_flow._is_final("2026-12-18T15:06:00+08:00", 1, d, now=sat)
+    assert etf_flow._is_final("2026-12-19T09:00:00+08:00", 1, d, now=sat)
+    # 周五盘中采的（未到收盘口径）→ 不算定稿，重采一次
+    assert not etf_flow._is_final("2026-12-18T14:00:00+08:00", 1, d, now=sat)
+    # 降级快照：过去交易日行情不会再变，按 10 分钟重试
+    assert etf_flow._is_final("2026-12-19T11:55:00+08:00", 0, d, now=sat)
+    assert not etf_flow._is_final("2026-12-19T11:45:00+08:00", 0, d, now=sat)
+    # 交易日开盘前回看上一交易日同理
+    mon = datetime(2026, 12, 21, 8, 30)
+    assert etf_flow._is_final("2026-12-18T15:06:00+08:00", 1, d, now=mon)
+
+
+def test_is_final_today_intraday_and_after_close():
+    d = date(2026, 12, 16)                          # 周三
+    # 盘中：完整快照 5 分钟、降级快照 1 分钟内有效
+    assert etf_flow._is_final("2026-12-16T09:56:30+08:00", 1, d,
+                              now=datetime(2026, 12, 16, 10, 0))
+    assert not etf_flow._is_final("2026-12-16T09:54:30+08:00", 1, d,
+                                  now=datetime(2026, 12, 16, 10, 0))
+    assert etf_flow._is_final("2026-12-16T09:59:30+08:00", 0, d,
+                              now=datetime(2026, 12, 16, 10, 0))
+    assert not etf_flow._is_final("2026-12-16T09:58:30+08:00", 0, d,
+                                  now=datetime(2026, 12, 16, 10, 0))
+    # 15:05 后：收盘口径的完整快照定稿；盘中采的不算
+    after = datetime(2026, 12, 16, 16, 0)
+    assert etf_flow._is_final("2026-12-16T15:06:00+08:00", 1, d, now=after)
+    assert not etf_flow._is_final("2026-12-16T14:59:00+08:00", 1, d, now=after)
+    # 当日降级快照仍按 1 分钟重试
+    assert etf_flow._is_final("2026-12-16T15:59:30+08:00", 0, d, now=after)
+    assert not etf_flow._is_final("2026-12-16T15:58:30+08:00", 0, d, now=after)
+    assert not etf_flow._is_final(None, 0, d, now=after)
+    assert not etf_flow._is_final("not-a-time", 1, d, now=after)
+
+
+def test_is_final_reads_utc_server_timestamps():
+    """部署机系统时区为 UTC：旧数据是 UTC 裸时间 / 带偏移时间，都要按北京时间判。"""
+    d = date(2026, 12, 18)
+    sat = datetime(2026, 12, 19, 12, 0)
+    # 北京周五 15:06 = UTC 07:06：带偏移的写法必须被识别成收盘后采集
+    assert etf_flow._is_final("2026-12-18T07:06:00+00:00", 1, d, now=sat)
+    assert not etf_flow._is_final("2026-12-18T06:59:00+00:00", 1, d, now=sat)
+
+
+def test_get_flow_concurrent_calls_collect_once(conn, monkeypatch):
+    """多标签页同时打开：同一天的采集只跑一次，其余请求等锁后直接吃结果。"""
+    today = etf_flow.live_date()
+    _, calls = _patch_sources(monkeypatch, today)
+    import threading
+
+    barrier = threading.Barrier(4)
+    results, errors = [], []
+
+    def worker():
+        c = db.connect()
+        try:
+            barrier.wait(timeout=10)
+            results.append(etf_flow.get_flow(c, today))
+        except Exception as e:      # pragma: no cover - 诊断用
+            errors.append(e)
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors and len(results) == 4
+    # 首次采集 27 次外部请求（13 K + 13 分时 + 1 报价）；并发请求不再各打一遍
+    assert len(calls) == 1 + 2 * len(etf_flow.POOL_CODES)
+    assert all(len(r["items"]) == len(etf_flow.POOL_CODES) for r in results)
+
 def _weekdays_back(end, n):
     out = []
     d = end

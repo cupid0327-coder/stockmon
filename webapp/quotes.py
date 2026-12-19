@@ -57,7 +57,9 @@ def _parse_cn(raw):
         if len(f) < 32:
             continue
         price = _f(f[3])
-        if price is None:
+        # 停牌 / 无成交时新浪返回价格 0：不是有效报价，跳过后看板回退到库内
+        # 最近收盘价，而不是显示 0.00 和 -100%
+        if price is None or price <= 0:
             continue
         prev = _f(f[2])
         chg = round((price / prev - 1) * 100, 2) if prev else None
@@ -70,18 +72,27 @@ def _parse_cn(raw):
 
 def _us_quote_date(stamp):
     """新浪美股时间戳 'Dec 15 04:00PM EST' → '2026-12-15'（跨年回退一年）。"""
-    m = re.search(r"([A-Z][a-z]{2})\s+(\d{1,2})", stamp or "")
+    m = re.search(r"([A-Za-z]{3})\s+(\d{1,2})", stamp or "")
     if not m:
         return None
     try:
-        md = datetime.strptime(f"{m.group(1)} {m.group(2)}", "%b %d")
+        month = datetime.strptime(m.group(1), "%b").month
+        day = int(m.group(2))
     except ValueError:
         return None
+    # 月份和日分开解析再补年份：strptime("%b %d") 不带年份在 Python 3.14 起弃用，
+    # 3.15 会直接抛错。行情时间戳不会来自未来，所以落在今年的日期只要不晚于
+    # 「今天 + 2 天」就取今年，否则取去年（跨年 / 2 月 29 日）
     now = datetime.now()
-    cand = md.replace(year=now.year)
-    if cand.date() > (now + timedelta(days=2)).date():
-        cand = md.replace(year=now.year - 1)
-    return cand.strftime("%Y-%m-%d")
+    limit = (now + timedelta(days=2)).date()
+    for year in (now.year, now.year - 1):
+        try:
+            cand = datetime(year, month, day)
+        except ValueError:
+            continue
+        if cand.date() <= limit:
+            return cand.strftime("%Y-%m-%d")
+    return None
 
 
 def _parse_us(raw):
@@ -92,7 +103,7 @@ def _parse_us(raw):
             continue
         price = _f(f[1])
         chg = _f(f[2])
-        if price is None or chg is None:
+        if price is None or price <= 0 or chg is None:
             continue
         stamp = f[25] if len(f) > 25 else ""
         out[m.group(1).upper()] = {

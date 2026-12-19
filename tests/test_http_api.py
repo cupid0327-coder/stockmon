@@ -337,3 +337,83 @@ def test_dashboard_groups_cn_etf_with_live_quotes(client, monkeypatch):
     item = g["cn_etf"][0]
     assert item["code"] == "510300" and item["price"] == 4.08
     assert item["day_change_pct"] == 0.5
+
+
+# ---------- 会话 Cookie / 测试邮件限频 / 时间戳 ----------
+
+def test_session_cookie_secure_follows_config(client, monkeypatch):
+    """HTTPS 部署用 STOCKMON_COOKIE_SECURE=1 打开 Secure；默认关（本地 http 调试）。"""
+    _make_user("admin01")
+    for flag in (False, True):
+        monkeypatch.setattr(config, "COOKIE_SECURE", flag)
+        r = client.post("/api/login", json={"username": "admin01",
+                                            "password": "supersecret"})
+        assert r.status_code == 200, r.text
+        header = r.headers["set-cookie"].lower()
+        assert ("; secure" in header) is flag
+        assert "httponly" in header and "samesite=lax" in header
+
+
+def test_test_email_rate_limited_per_user(client, monkeypatch):
+    """测试邮件每个用户 60 秒一封：登录用户不能无限触发发信。"""
+    from webapp import app as app_mod
+    uid = _make_user("admin01")
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE users SET email = 'me@example.com' WHERE id = ?",
+                     (uid,))
+        conn.commit()
+    finally:
+        conn.close()
+    sent = []
+    monkeypatch.setattr(mailer, "send_mail",
+                        lambda to, subject, body: sent.append(to) or True)
+    _login(client, "admin01")
+    assert client.post("/api/test-email").status_code == 200
+    assert client.post("/api/test-email").status_code == 429      # 60 秒内第二封
+    # 冷却期满后恢复；管理页的 SMTP 测试共用同一个限额
+    app_mod._TEST_MAIL_SENT[uid] -= app_mod._TEST_MAIL_COOLDOWN
+    assert client.post("/api/test-email").status_code == 200
+    assert client.post("/api/admin/mail/test").status_code == 429
+    assert sent == ["me@example.com", "me@example.com"]
+
+
+def test_api_timestamps_carry_timezone(client):
+    """created_at 在库里是 UTC 裸时间：接口输出补上时区，前端才不会差 8 小时。"""
+    uid = _make_user("admin01")
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE users SET created_at = '2026-12-18T02:00:00' WHERE id = ?",
+                     (uid,))
+        conn.execute(
+            "INSERT INTO instruments (user_id, market, code, name, sina_code, "
+            "secid, created_at) VALUES (?,?,?,?,?,?,?)",
+            (uid, "cn_stock", "600519", "贵州茅台", "sh600519", "1.600519",
+             "2026-12-18 02:00:00"))          # SQLite datetime('now') 的写法
+        conn.commit()
+    finally:
+        conn.close()
+    _login(client, "admin01")
+    expect = "2026-12-18T10:00:00+08:00"
+    assert client.get("/api/me").json()["created_at"] == expect
+    assert client.get("/api/admin/users").json()["users"][0]["created_at"] == expect
+    assert client.get("/api/instruments").json()["items"][0]["created_at"] == expect
+    assert client.get("/api/dashboard").json()["generated_at"].endswith("+08:00")
+
+
+def test_backdrop_entries_carry_sina_code(client, monkeypatch):
+    """行内迷你图要按 sina_code 匹配：裸 code 不唯一（000001 上证指数 vs 平安银行）。"""
+    from webapp import baseline_gen
+    uid = _make_user("admin01")
+    _add_000001_pair(uid)
+    closes = [{"date": f"2026-11-{i % 28 + 1:02d}", "close": 10 + i, "volume": 1}
+              for i in range(90)]
+    monkeypatch.setattr(baseline_gen, "daily_closes",
+                        lambda *a, **k: {"bars": closes, "source": "test"})
+    monkeypatch.setattr(baseline_gen, "intraday_series",
+                        lambda *a, **k: {"points": [], "preClose": None})
+    _login(client, "admin01")
+    entries = {e["sina_code"]: e for e in client.get("/api/backdrop").json()["series"]}
+    assert set(entries) == {"sh000001", "sz000001"}
+    assert entries["sh000001"]["market"] == "cn_index"
+    assert entries["sz000001"]["market"] == "cn_stock"

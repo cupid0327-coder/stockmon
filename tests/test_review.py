@@ -170,7 +170,7 @@ def _auto_fixture(indices=True):
     }
 
 
-def test_get_auto_caches_snapshot_and_serves_past_dates(conn, monkeypatch):
+def test_get_auto_caches_snapshot_and_serves_past_dates(conn, monkeypatch, cn_clock):
     calls = []
 
     def fake_collect(c, d):
@@ -178,7 +178,7 @@ def test_get_auto_caches_snapshot_and_serves_past_dates(conn, monkeypatch):
         return _auto_fixture()
 
     monkeypatch.setattr(review, "collect_auto", fake_collect)
-    today = review.review_date()
+    today = cn_clock(datetime(2026, 12, 16, 16, 0, tzinfo=CN))
     a1, cached1 = review.get_auto(conn, today)
     assert cached1 is False and len(calls) == 1
     a2, cached2 = review.get_auto(conn, today)
@@ -200,7 +200,7 @@ def test_get_auto_caches_snapshot_and_serves_past_dates(conn, monkeypatch):
         review.get_auto(conn, date(2099, 1, 1))
 
 
-def test_get_auto_degraded_snapshot_retries_quickly(conn, monkeypatch):
+def test_get_auto_degraded_snapshot_retries_quickly(conn, monkeypatch, cn_clock):
     calls = []
 
     def fake_collect(c, d):
@@ -210,13 +210,66 @@ def test_get_auto_degraded_snapshot_retries_quickly(conn, monkeypatch):
         return out
 
     monkeypatch.setattr(review, "collect_auto", fake_collect)
-    today = review.review_date()
+    today = cn_clock(datetime(2026, 12, 16, 16, 0, tzinfo=CN))
     review.get_auto(conn, today)
     # 把快照时间改到 2 分钟前：正常快照仍有效，降级快照（有 notes）应重试
-    conn.execute("UPDATE review_snapshots SET created_at = datetime('now', '-2 minutes')")
+    stale = (datetime(2026, 12, 16, 15, 58, tzinfo=CN)).isoformat(timespec="seconds")
+    conn.execute("UPDATE review_snapshots SET created_at = ?", (stale,))
     conn.commit()
     _, cached = review.get_auto(conn, today)
     assert cached is False and len(calls) == 2
+    # 完整快照 2 分钟前采的 → 仍在 10 分钟有效期内，不重采
+    conn.execute("UPDATE review_snapshots SET payload_json = ?", (__import__("json").dumps(_auto_fixture()),))
+    conn.execute("UPDATE review_snapshots SET created_at = ?", (stale,))
+    conn.commit()
+    _, cached = review.get_auto(conn, today)
+    assert cached is True and len(calls) == 2
+
+
+def test_to_beijing_handles_naive_and_offset_timestamps():
+    """库内时间戳统一换算到北京时间：旧数据（服务器本地裸时间）与带偏移的新数据。"""
+    bj = review.to_beijing("2026-12-18T07:06:00+00:00")
+    assert bj.hour == 15 and bj.minute == 6 and bj.utcoffset().total_seconds() == 8 * 3600
+    assert review.to_beijing("2026-12-18T15:06:00+08:00").hour == 15
+    assert review.iso_beijing("2026-12-18T15:06:00+08:00") == "2026-12-18T15:06:00+08:00"
+    # 裸时间按写入时的服务器本地时间还原：机器时区是什么就是什么，不能丢字段
+    naive = review.to_beijing("2026-12-18 15:06:00")
+    assert naive is not None and naive.utcoffset() is not None
+    assert review.to_beijing(None) is None and review.to_beijing("x") is None
+    assert review.iso_beijing("x") == "x"
+
+
+def test_get_auto_concurrent_calls_collect_once(conn, monkeypatch, cn_clock):
+    """多个请求同时打开复盘页：当日快照只采一次（其余等锁后吃缓存）。"""
+    import threading
+
+    today = cn_clock(datetime(2026, 12, 16, 16, 0, tzinfo=CN))
+    calls = []
+
+    def fake_collect(c, d):
+        calls.append(d)
+        return _auto_fixture()
+
+    monkeypatch.setattr(review, "collect_auto", fake_collect)
+    barrier = threading.Barrier(4)
+    errors = []
+
+    def worker():
+        c = db.connect()
+        try:
+            barrier.wait(timeout=10)
+            review.get_auto(c, today)
+        except Exception as e:      # pragma: no cover - 诊断用
+            errors.append(e)
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors and len(calls) == 1
 
 
 # ---------------------------------------------------------------- API contract

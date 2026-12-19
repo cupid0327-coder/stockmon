@@ -1,6 +1,8 @@
 """备用数据源解析正确性：雪球列序/分时 symbol、腾讯 qt 基本面、东财失败兜底。"""
 import json
 
+import pytest
+
 import a_share_breakdown as det
 from webapp import baseline_gen as bg, quotes
 
@@ -133,6 +135,170 @@ def test_kline_compute_derives_fallback_symbols(monkeypatch):
     monkeypatch.setattr(bg, "xueqiu_daily", xq)
     out = bg._kline_compute("106.BABA", sina_code="gb_baba")
     assert out["source"] == "xueqiu" and seen["xueqiu"] == "BABA"
+
+
+def test_us_quote_meta_maps_exchange_suffix_to_secid_prefix(monkeypatch):
+    """东财不可达时靠腾讯代码后缀定市场：.OQ=NASDAQ(105) / .N=NYSE(106) /
+    .AM=NYSE American(107)。旧实现把 AMEX 全归到 NYSE。"""
+    def fake_fetch(url, headers=None, timeout=12):
+        table = {
+            "usCVU": 'v_usCVU="200~CPI航空~CVU.AM~4.78~4.80~0~0";',
+            "usNVDA": 'v_usNVDA="200~英伟达~NVDA.OQ~119.2~123.6~0~0";',
+            "usBABA": 'v_usBABA="200~阿里巴巴~BABA.N~119.2~123.6~0";',
+        }
+        for sym, line in table.items():
+            if sym in url:
+                return line.encode("gbk")
+        raise AssertionError(url)
+
+    monkeypatch.setattr(bg, "_fetch", fake_fetch)
+    assert bg._us_quote_meta("CVU") == ("CPI航空", "107")
+    assert bg._us_quote_meta("NVDA") == ("英伟达", "105")
+    assert bg._us_quote_meta("BABA") == ("阿里巴巴", "106")
+
+
+def test_us_quote_meta_falls_back_to_xueqiu_exchange(monkeypatch):
+    """腾讯也不可达时看雪球 quote 的 exchange 字段定市场。"""
+    def dead(url, headers=None, timeout=12):
+        raise RuntimeError("tencent down")
+
+    monkeypatch.setattr(bg, "_fetch", dead)
+    table = {"NVDA": {"name": "英伟达-N", "exchange": "NASDAQ"},
+             "BABA": {"name": "阿里巴巴-N", "exchange": "NYSE"},
+             "CVU": {"name": "CPI航空-N", "exchange": "NYSE MKT"}}
+    monkeypatch.setattr(bg, "_xueqiu_quote", lambda sym: table.get(sym, {}))
+    assert bg._us_quote_meta("NVDA") == ("英伟达-N", "105")
+    assert bg._us_quote_meta("BABA") == ("阿里巴巴-N", "106")
+    assert bg._us_quote_meta("CVU") == ("CPI航空-N", "107")
+    assert bg._us_quote_meta("NOPE") is None
+
+
+def test_cn_exdiv_label_detects_exchange_xd_prefix():
+    assert bg.cn_exdiv_label("XD贵州茅")
+    assert bg.cn_exdiv_label("XR平安银")
+    assert bg.cn_exdiv_label("DR某某某")
+    assert bg.cn_exdiv_label("贵州茅\ufffd")        # 截在多字节字符中间
+    assert not bg.cn_exdiv_label("贵州茅台")
+    assert not bg.cn_exdiv_label("京东方A")
+    assert not bg.cn_exdiv_label("沪深300ETF华泰柏瑞")
+    assert not bg.cn_exdiv_label("")
+    assert not bg.cn_exdiv_label(None)
+
+
+def test_cn_quote_meta_replaces_exdiv_label_with_xueqiu_short_name(monkeypatch):
+    """行情接口里的「名称」是交易所的当日标签：除权除息日变成 "XD贵州茅"，新浪 /
+    腾讯 / 雪球 / 东财给的都一样，且一直挂到下一个交易日开盘。落库前统一换成雪球
+    F10 的证券简称；现价仍取给出行情的那一家。"""
+    asked = []
+
+    def xd_fetch(url, headers=None, timeout=12):
+        if "qt.gtimg.cn" in url:
+            return _qt_line("sh600519", "XD贵州茅", 1500.0, 0.8).encode("gbk")
+        raise AssertionError(url)
+
+    def em_fail(secid):
+        raise RuntimeError("eastmoney blocked")
+
+    def f10(sym):
+        asked.append(sym)
+        return "贵州茅台"
+
+    monkeypatch.setattr(bg, "_em_quote", em_fail)
+    monkeypatch.setattr(bg, "_fetch", xd_fetch)
+    monkeypatch.setattr(bg, "_xueqiu_short_name", f10)
+    assert bg._cn_quote_meta("1.600519") == {"name": "贵州茅台", "price": 1500.0}
+    assert asked == ["SH600519"]
+
+    # 东财可达时给的同样是标签（东财 f14 不例外），价用东财的
+    monkeypatch.setattr(bg, "_em_quote", lambda secid: {"name": "XD贵州茅", "price": 1516.44})
+    assert bg._cn_quote_meta("1.600519") == {"name": "贵州茅台", "price": 1516.44}
+
+    # 雪球 F10 不可用：标签原样返回（仍可识别，每周基线重算会再修），不硬去掉前缀
+    monkeypatch.setattr(bg, "_em_quote", em_fail)
+    monkeypatch.setattr(bg, "_xueqiu_short_name", lambda sym: "")
+    assert bg._cn_quote_meta("1.600519") == {"name": "XD贵州茅", "price": 1500.0}
+    monkeypatch.setattr(bg, "_xueqiu_short_name", lambda sym: "XD贵州茅")
+    assert bg._cn_quote_meta("1.600519")["name"] == "XD贵州茅"
+
+    # 腾讯也不可达：名称取雪球 quote（同样是标签），照样换成简称
+    def dead(url, headers=None, timeout=12):
+        raise RuntimeError("tencent down")
+
+    monkeypatch.setattr(bg, "_fetch", dead)
+    monkeypatch.setattr(bg, "_xueqiu_quote",
+                        lambda sym: {"name": "XD贵州茅", "current": 1498.0})
+    monkeypatch.setattr(bg, "_xueqiu_short_name", f10)
+    assert bg._cn_quote_meta("1.600519") == {"name": "贵州茅台", "price": 1498.0}
+    monkeypatch.setattr(bg, "_xueqiu_quote", lambda sym: {})
+    assert bg._cn_quote_meta("1.600519") is None
+
+    # 名字本来就干净：不多问雪球 F10
+    monkeypatch.setattr(bg, "_fetch", lambda url, headers=None, timeout=12:
+                        _qt_line("sh600519", "贵州茅台", 1500.0, 0.8).encode("gbk"))
+    asked.clear()
+    monkeypatch.setattr(bg, "_xueqiu_short_name",
+                        lambda sym: asked.append(sym) or "不该被调用")
+    assert bg._cn_quote_meta("1.600519") == {"name": "贵州茅台", "price": 1500.0}
+    assert asked == []
+
+
+def test_cn_etf_keeps_labeled_name_so_validation_still_passes(monkeypatch):
+    """ETF 在雪球 F10 没有简称：带标签的名字原样保留，仍含 ETF 字样、照常放行。"""
+    monkeypatch.setattr(bg, "_em_quote", lambda secid: None)
+    monkeypatch.setattr(bg, "_fetch", lambda url, headers=None, timeout=12:
+                        _qt_line("sh510300", "XD沪深300ETF华泰柏瑞", 4.1, 0.8).encode("gbk"))
+    monkeypatch.setattr(bg, "_xueqiu_short_name", lambda sym: "")
+    out = bg.resolve("cn_etf", "510300")
+    assert out["name"] == "XD沪深300ETF华泰柏瑞"
+    monkeypatch.setattr(bg, "_fetch", lambda url, headers=None, timeout=12:
+                        _qt_line("sh510300", "贵州茅台", 4.1, 0.8).encode("gbk"))
+    with pytest.raises(bg.BaselineError):
+        bg.resolve("cn_etf", "510300")
+
+
+def test_stooq_symbol_for_covers_us_only():
+    assert bg.stooq_symbol_for("us_index", "DJI") == "^dji"
+    assert bg.stooq_symbol_for("us_index", "SOX") == "^sox"
+    assert bg.stooq_symbol_for("us_index", "IXIC") is None      # 与原内联写法一致
+    assert bg.stooq_symbol_for("us_stock", "NVDA") == "nvda.us"
+    assert bg.stooq_symbol_for("cn_stock", "600519") is None
+    assert bg.stooq_symbol_for("cn_index", "000001") is None
+
+
+def test_build_instrument_cn_fallbacks_use_prefixed_symbols(monkeypatch):
+    """A 股的雪球 / 雅虎回退要用 SH600000 / 600000.SS：裸代码两家都解析不了，
+    这两级回退原先永远不通。"""
+    seen = []
+
+    def fake_resolve(market, code):
+        return {"code": "600000", "name": "浦发银行", "sina_code": "sh600000",
+                "secid": "1.600000", "volume_waived": 0}
+
+    def fake_compute(**kw):
+        seen.append(kw)
+        if "yahoo_symbol" not in kw:            # 东财 / 腾讯 / 雪球都挂 → 走到雅虎
+            raise RuntimeError("source down")
+        return {"ma250": 10.0, "ma250_asof": "2026-12-16", "weekly_macd": "alive",
+                "last_price": 10.0, "bars": 300}
+
+    monkeypatch.setattr(bg, "resolve", fake_resolve)
+    monkeypatch.setattr(bg, "compute_baseline", fake_compute)
+    out = bg.build_instrument("cn_stock", "600000")
+    assert out["ma250"] == 10.0
+    assert [k.get("xueqiu_symbol") for k in seen if "xueqiu_symbol" in k] == ["SH600000"]
+    assert [k.get("yahoo_symbol") for k in seen if "yahoo_symbol" in k] == ["600000.SS"]
+
+
+def test_fetch_quotes_ignores_zero_price_quotes():
+    """停牌股新浪返回价格 0：不是有效报价，跳过后看板回退到库内最近收盘价。"""
+    raw = ('var hq_str_sh600000="浦发银行,0.00,10.32,0.00,0.00,0.00,0,0,0,0,'
+           '0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2026-12-18,00:00:00,00";\n'
+           'var hq_str_sh600519="贵州茅台,1500.00,1490.00,1495.00,1500.00,1480.00,'
+           '0,0,100,149500.00,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,'
+           '2026-12-18,15:00:00,00";\n')
+    out = quotes._parse_cn(raw)
+    assert "sh600000" not in out
+    assert out["sh600519"]["price"] == 1495.0
 
 
 def test_fetch_quotes_falls_back_to_tencent_qt_when_em_fails(monkeypatch):

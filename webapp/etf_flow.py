@@ -17,6 +17,8 @@
 import json
 import logging
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -51,6 +53,11 @@ BURST_FLOOR_5M = 5e7      # 5 分钟脉冲绝对下限 5000 万
 DIR_UP = 0.15             # 脉冲段涨跌幅 ≥ +0.15% → 拉升
 DIR_DOWN = -0.15          # 脉冲段涨跌幅 ≤ -0.15% → 下砸
 TAIL_TIME = "14:30"       # 尾盘脉冲起点阈值
+
+# 缓存有效期（秒）：盘中完整快照 / 降级快照重试 / 过去交易日降级快照重试
+FRESH_SECS = 300
+RETRY_SECS = 60
+PAST_RETRY_SECS = 600
 
 # 判定阈值
 NET_SIG = 1e8             # 份额净申赎 ±1 亿才算方向信号
@@ -108,8 +115,24 @@ def live_date(now=None):
     return review_mod.display_date(cur)
 
 
+def _bj_now():
+    """北京 wall clock（naive）。落库时间戳与定稿判定共用这一口钟——不能用
+    datetime.now()：部署机系统时区多为 UTC，15:05 收盘边界会整体错位。"""
+    return review_mod.cn_now().replace(tzinfo=None)
+
+
 def _now_iso():
-    return datetime.now().isoformat(timespec="seconds")
+    # 自带 +08:00 偏移：库里旧数据是不带时区的服务器本地时间，读取时据此区分
+    return review_mod.cn_now().isoformat(timespec="seconds")
+
+
+def _to_bj(raw):
+    """库内时间戳 → 北京 wall clock（naive）；解析失败返回 None。
+
+    旧数据不带时区（写入时的服务器本地时间），由 review.to_beijing 按系统时区还原。
+    """
+    ts = review_mod.to_beijing(raw)
+    return ts.replace(tzinfo=None) if ts else None
 
 
 # ---------------------------------------------------------------- quotes
@@ -442,6 +465,8 @@ def _load_rows(conn, ds):
         except Exception:
             d["bursts"] = []
         d["group"] = d.pop("grp", None)
+        # 旧数据是不带时区的服务器本地时间，统一成带 +08:00 的 ISO 串再给前端
+        d["updated_at"] = review_mod.iso_beijing(d.get("updated_at"))
         out.append(d)
     return out
 
@@ -454,24 +479,29 @@ def _shares_from(conn):
 
 
 def _is_final(updated_at, ok, d, now=None):
-    """当日数据是否可直接用缓存：盘中 5 分钟（降级 1 分钟）有效；15:05 后
-    采到完整数据（ok=1）即定稿；降级快照 1 分钟内不重复重试。"""
-    if not updated_at:
+    """某日数据是否可直接用缓存。
+
+    - 目标日仍在盘中（当日 15:05 前）：完整快照 5 分钟、降级快照 1 分钟内有效；
+    - 目标日已收盘（当日 15:05 后，或周末 / 休市日 / 开盘前回看上一交易日）：
+      收盘后采到的完整快照（ok=1）即定稿；降级快照仍按间隔重试——过去交易日的
+      行情不会再变，只有数据源恢复才可能补齐，重试间隔放宽到 10 分钟。
+    """
+    ts = _to_bj(updated_at)
+    if ts is None:
         return False
-    try:
-        ts = datetime.fromisoformat(updated_at)
-    except ValueError:
-        return False
-    now = now or datetime.now()
+    now = now or _bj_now()
     if now.tzinfo is not None:
-        now = now.replace(tzinfo=None)
-    if ts.tzinfo is not None:
-        ts = ts.replace(tzinfo=None)
-    if now.date() == d and (now.hour, now.minute) < (15, 5):
-        return (now - ts).total_seconds() < (300 if ok else 60)
-    if ts.date() == d and (ts.hour, ts.minute) >= (15, 5):
-        return bool(ok) or (now - ts).total_seconds() < 60
-    return False
+        now = now.astimezone(review_mod.CN_TZ).replace(tzinfo=None)
+    age = (now - ts).total_seconds()
+    same_day = now.date() == d
+    closed = now.date() > d or (same_day and (now.hour, now.minute) >= (15, 5))
+    if not closed:
+        return 0 <= age < (FRESH_SECS if ok else RETRY_SECS)
+    after_close = ts.date() > d or (ts.date() == d
+                                    and (ts.hour, ts.minute) >= (15, 5))
+    if ok and after_close:
+        return True
+    return 0 <= age < (RETRY_SECS if same_day else PAST_RETRY_SECS)
 
 
 # ---------------------------------------------------------------- collect / read
@@ -659,6 +689,20 @@ def _timeline(items):
     return out
 
 
+def _rows_state(conn, ds):
+    """某日已落库行的 (最新 updated_at, 是否全部完整 ok=1)。"""
+    row = conn.execute(
+        "SELECT MAX(updated_at) AS u, MIN(ok) AS ok FROM etf_flow_daily "
+        "WHERE date = ?", (ds,)).fetchone()
+    updated = row["u"] if row else None
+    ok = bool(row["ok"]) if row and row["ok"] is not None else False
+    return updated, ok
+
+
+# date-iso -> time.monotonic()：最近一次采集完成的时刻（只在持有该日采集锁时读写）
+_COLLECT_DONE = {}
+
+
 def get_flow(conn, d=None, force=False):
     """读取某日 ETF 资金动向；当日数据过期时自动采集（force 强制刷新）。"""
     today = live_date()
@@ -668,17 +712,22 @@ def get_flow(conn, d=None, force=False):
     ds = _iso(d)
     notes = []
     if d == today:
-        row = conn.execute(
-            "SELECT MAX(updated_at) AS u, MIN(ok) AS ok FROM etf_flow_daily "
-            "WHERE date = ?", (ds,)).fetchone()
-        updated = row["u"] if row else None
-        ok = bool(row["ok"]) if row and row["ok"] is not None else False
-        if force or not _is_final(updated, ok, d):
-            try:
-                notes = collect_day(conn, d) or []
-            except Exception as e:
-                log.warning("etf flow collect failed: %s", e)
-                notes = [f"ETF 资金数据采集失败：{e}"]
+        asked = time.monotonic()
+        with baseline_gen.keyed_lock("etf_flow:" + ds):
+            # 同一时刻只让一个线程采集（多标签页/多用户同时打开、或页面请求
+            # 撞上调度器留档）；等锁期间别的线程刚采完就直接用它的结果——
+            # 那次采集发生在本次请求之后，对 force 也算满足
+            reused = _COLLECT_DONE.get(ds, -1.0) >= asked
+            if not reused:
+                updated, ok = _rows_state(conn, ds)
+                if force or not _is_final(updated, ok, d):
+                    try:
+                        notes = collect_day(conn, d) or []
+                    except Exception as e:
+                        log.warning("etf flow collect failed: %s", e)
+                        notes = [f"ETF 资金数据采集失败：{e}"]
+                    else:
+                        _COLLECT_DONE[ds] = time.monotonic()
     rows = _load_rows(conn, ds)
     if not rows:
         if d == today and not notes:
@@ -696,7 +745,8 @@ def get_flow(conn, d=None, force=False):
         notes.append("该日期为 5 分钟 K 线回填数据：无份额（净申赎）与 1 分钟脉冲，仅成交额 / 5 分钟脉冲")
     if summary["avg_amount20"] is None:
         notes.append("近 20 日成交额基线不足，放量倍数与脉冲不可用")
-    asof = max((it.get("updated_at") or "" for it in rows), default="") or None
+    asof = review_mod.iso_beijing(
+        max((it.get("updated_at") or "" for it in rows), default="")) or None
     return {
         "date": ds, "asof": asof, "notes": notes,
         "summary": summary, "items": rows, "timeline": _timeline(rows),

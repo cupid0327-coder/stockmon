@@ -18,7 +18,9 @@ os.environ.setdefault("STOCKMON_SMTP_HOST", "")
 
 import pytest  # noqa: E402
 
-from webapp import config, db  # noqa: E402
+from datetime import datetime
+
+from webapp import config, db, review  # noqa: E402
 
 _TABLES = ("events", "instrument_status", "instruments", "sessions",
            "users", "runs", "settings", "cache_blob",
@@ -70,3 +72,17 @@ def conn():
         yield c
     finally:
         c.close()
+
+
+@pytest.fixture
+def cn_clock(monkeypatch):
+    """冻结北京时间源 review.cn_now —— 默认显示日 / ETF 定稿判定 / 留档节流
+    都从它取。不冻结的话用例会随跑测试的真实时刻（周末、开盘前、盘中）变红。
+
+    用法：today = cn_clock(datetime(2026, 12, 16, 10, 0, tzinfo=review.CN_TZ))
+    返回冻结时刻对应的日子。etf_flow.live_date 也走它，无需另行 patch。
+    """
+    def freeze(dt):
+        monkeypatch.setattr(review, "cn_now", lambda: dt)
+        return dt.date()
+    return freeze

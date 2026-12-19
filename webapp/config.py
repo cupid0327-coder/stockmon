@@ -45,5 +45,7 @@ def smtp_configured() -> bool:
 
 SESSION_COOKIE = "stockmon_session"
 SESSION_TTL_DAYS = 30
+# 会话 Cookie 是否带 Secure：HTTPS 部署（nginx + certbot）设为 1，本地 http 调试保持 0
+COOKIE_SECURE = os.environ.get("STOCKMON_COOKIE_SECURE", "0") == "1"
 
 TZ_NAME = "Asia/Shanghai"
